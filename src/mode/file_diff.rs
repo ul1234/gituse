@@ -60,6 +60,8 @@ pub struct Patch {
     pub split: Vec<SplitRow>,
     // digits of the biggest line number of the split view
     number_width: usize,
+    // cells of the longest line of code, to know how far the view can be scrolled to the right
+    max_code_width: usize,
 }
 impl Patch {
     fn new(unified: Vec<DiffLine>) -> Self {
@@ -73,24 +75,54 @@ impl Patch {
             .flatten()
             .max()
             .unwrap_or(0);
-        Self { unified, split, number_width: max_no.to_string().len() }
+        let max_code_width = unified
+            .iter()
+            .filter(|line| matches!(line.kind, DiffKind::Added | DiffKind::Removed | DiffKind::Context))
+            .map(|line| line.text.chars().skip(1).map(char_width).sum())
+            .max()
+            .unwrap_or(0);
+        Self { unified, split, number_width: max_no.to_string().len(), max_code_width }
+    }
+
+    /// How many cells the code can be scrolled to the right in a pane `width` cells wide: up to
+    /// the point where the longest line ends at the right edge.
+    pub fn max_hscroll(&self, split: bool, width: usize) -> usize {
+        let visible =
+            if split { side_widths(width).0.saturating_sub(self.number_width + 1) } else { width.saturating_sub(1) };
+        self.max_code_width.saturating_sub(visible)
+    }
+
+    /// Rows of the unified view. The code is shifted `hscroll` cells to the left, the +/- in
+    /// front of it stays.
+    pub fn unified_lines(&self, scroll: usize, height: usize, hscroll: usize) -> Vec<Line> {
+        let mut lines = Vec::new();
+        for line in self.unified.iter().skip(scroll).take(height) {
+            let text = match line.kind {
+                DiffKind::Added | DiffKind::Removed | DiffKind::Context if hscroll > 0 => {
+                    let (prefix, code) = line.text.split_at(line.text.chars().next().map_or(0, char::len_utf8));
+                    format!("{}{}", prefix, skip_cells(code, hscroll))
+                }
+                _ => line.text.clone(),
+            };
+            lines.push(Line::plain(line.kind.color(), text));
+        }
+        lines
     }
 
     /// Rows of the side by side view for a pane `width` cells wide: old file on the left, new file
-    /// on the right, a line number in front of each side.
-    pub fn split_lines(&self, scroll: usize, height: usize, width: usize) -> Vec<Line> {
-        // one cell goes to the separator, the right side gets the odd one
-        let left_w = width.saturating_sub(1) / 2;
-        let right_w = width.saturating_sub(1) - left_w;
+    /// on the right, a line number in front of each side. The code of both sides is shifted
+    /// `hscroll` cells to the left.
+    pub fn split_lines(&self, scroll: usize, height: usize, width: usize, hscroll: usize) -> Vec<Line> {
+        let (left_w, right_w) = side_widths(width);
 
         let mut lines = Vec::new();
         for row in self.split.iter().skip(scroll).take(height) {
             let line = match row {
                 SplitRow::Full(kind, text) => Line::plain(kind.color(), text.clone()),
                 SplitRow::Pair(old, new) => {
-                    let mut spans = self.cell_spans(old, left_w);
+                    let mut spans = self.cell_spans(old, left_w, hscroll);
                     spans.push(Span::new(Color::DarkGray, "\u{2502}"));
-                    spans.extend(self.cell_spans(new, right_w));
+                    spans.extend(self.cell_spans(new, right_w, hscroll));
                     Line::new(Color::Black, spans)
                 }
             };
@@ -100,17 +132,40 @@ impl Patch {
     }
 
     // Number and code of one side, together exactly `width` cells.
-    fn cell_spans(&self, cell: &Option<SplitCell>, width: usize) -> Vec<Span> {
+    fn cell_spans(&self, cell: &Option<SplitCell>, width: usize, hscroll: usize) -> Vec<Span> {
         // the number and the space after it
         let gutter = self.number_width + 1;
         match cell {
             Some(cell) => vec![
                 Span::new(Color::DarkGray, fit(&format!("{:>w$} ", cell.no, w = self.number_width), width.min(gutter))),
-                Span::new(cell.kind.color(), fit(&cell.text, width.saturating_sub(gutter))),
+                Span::new(cell.kind.color(), fit(&skip_cells(&cell.text, hscroll), width.saturating_sub(gutter))),
             ],
             None => vec![Span::new(Color::White, fit("", width))],
         }
     }
+}
+
+// Widths of the old and the new side of the split view in a pane `width` cells wide. One cell
+// goes to the separator, the right side gets the odd one.
+fn side_widths(width: usize) -> (usize, usize) {
+    let left = width.saturating_sub(1) / 2;
+    (left, width.saturating_sub(1) - left)
+}
+
+// `text` without its first `cells` cells. A wide char cut in the middle is replaced by a space,
+// so the rest keeps its place.
+fn skip_cells(text: &str, cells: usize) -> String {
+    let mut skipped = 0;
+    let mut chars = text.chars();
+    while skipped < cells {
+        match chars.next() {
+            Some(c) => skipped += if c.is_control() { 1 } else { char_width(c) },
+            None => break,
+        }
+    }
+    let mut out = " ".repeat(skipped.saturating_sub(cells));
+    out.push_str(chars.as_str());
+    out
 }
 
 // Clip `text` to `width` cells, or pad it with spaces up to that. A control char counts as one
@@ -305,11 +360,27 @@ mod tests {
     fn split_rows_have_the_width_of_the_pane() {
         let patch = parse_diff("@@ -1 +1 @@\n-old \u{4e2d}\n+new\n");
         for width in [21, 40, 41] {
-            let lines = patch.split_lines(0, 10, width);
+            let lines = patch.split_lines(0, 10, width, 0);
             let pair = &lines[1];
             let cells: usize = pair.spans.iter().map(|s| s.text.chars().map(char_width).sum::<usize>()).sum();
             assert_eq!(cells, width);
         }
+    }
+
+    #[test]
+    fn code_scrolls_to_the_left() {
+        assert_eq!(skip_cells("abcdef", 2), "cdef");
+        assert_eq!(skip_cells("ab", 5), "");
+        // the wide char is cut in half: its second cell becomes a space
+        assert_eq!(skip_cells("\u{4e2d}x", 1), " x");
+
+        let patch = parse_diff("@@ -1 +1 @@\n+abcdef\n");
+        assert_eq!(patch.unified_lines(0, 5, 2)[1].spans[0].text, "+cdef");
+        let split = patch.split_lines(0, 5, 21, 2);
+        assert!(split[1].spans.iter().any(|s| s.text.starts_with("cdef")));
+        // longest code is 6 cells; 20 wide split leaves 9-2=7 for the code of a side
+        assert_eq!(patch.max_hscroll(false, 4), 3);
+        assert_eq!(patch.max_hscroll(true, 21), 0);
     }
 
     #[test]

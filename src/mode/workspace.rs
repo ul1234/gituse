@@ -31,6 +31,9 @@ type Files = BackendResult<Arc<Vec<RevisionEntry>>>;
 // Most diffs kept. They are bigger than the file lists, and git makes one in a blink.
 const DIFF_CACHE_MAX_LEN: usize = 30;
 
+// Cells the code moves with one press of Left or Right in the diff pane.
+const HSCROLL_STEP: usize = 8;
+
 // A diff is identified by the commit hash and the path of the file.
 type DiffKey = (String, String);
 type FileDiff = BackendResult<Arc<Patch>>;
@@ -115,6 +118,8 @@ pub struct Mode {
     diff_shown: Option<DiffKey>,
     // first row of the diff that is drawn
     diff_scroll: usize,
+    // cells of the code that are scrolled out on the left (long lines)
+    diff_hscroll: usize,
     // true: old and new file side by side, false: one column like "git diff"
     side_by_side: bool,
 }
@@ -233,12 +238,20 @@ impl Mode {
         }
     }
 
+    // The diff that is shown, if it is loaded.
+    fn diff_patch(&self) -> Option<&Patch> {
+        match self.diff_target().and_then(|key| self.diff_cache.get(&key)) {
+            Some(Ok(patch)) => Some(patch),
+            _ => None,
+        }
+    }
+
     // Rows of the diff that is shown, 0 when there is none.
     fn diff_len(&self) -> usize {
-        match self.diff_target().and_then(|key| self.diff_cache.get(&key)) {
-            Some(Ok(patch)) if self.side_by_side => patch.split.len(),
-            Some(Ok(patch)) => patch.unified.len(),
-            _ => 0,
+        match self.diff_patch() {
+            Some(patch) if self.side_by_side => patch.split.len(),
+            Some(patch) => patch.unified.len(),
+            None => 0,
         }
     }
 
@@ -255,6 +268,7 @@ impl Mode {
 
         if self.diff_shown.as_ref() != Some(&key) {
             self.diff_scroll = 0;
+            self.diff_hscroll = 0;
             self.diff_shown = Some(key.clone());
         }
 
@@ -413,10 +427,20 @@ impl Mode {
         // the last page stays full
         self.diff_scroll = self.diff_scroll.min(self.diff_len().saturating_sub(height));
 
-        // Left is "back" for the whole program, but here it goes back to the tree
-        if key == Key::Left {
-            self.focus = Focus::Files;
+        // Right and Left move the code sideways, for lines that are longer than the pane. Left
+        // with nothing scrolled goes back to the tree.
+        let width = Layout::new(ctx.viewport_size).diff.inner_width();
+        match key {
+            Key::Right => {
+                let max = self.diff_patch().map_or(0, |patch| patch.max_hscroll(self.side_by_side, width));
+                self.diff_hscroll = (self.diff_hscroll + HSCROLL_STEP).min(max);
+            }
+            Key::Left if self.diff_hscroll > 0 => self.diff_hscroll = self.diff_hscroll.saturating_sub(HSCROLL_STEP),
+            Key::Left => self.focus = Focus::Files,
+            _ => (),
         }
+
+        // Left is "back" for the whole program, but here it belongs to the diff
         ModeStatus { pending_input: key == Key::Left }
     }
 
@@ -514,21 +538,16 @@ impl Mode {
         };
 
         let lines = match self.diff_cache.get(&key) {
-            Some(Ok(patch)) if self.side_by_side => patch.split_lines(self.diff_scroll, height, width),
-            Some(Ok(patch)) => patch
-                .unified
-                .iter()
-                .skip(self.diff_scroll)
-                .take(height)
-                .map(|line| Line::plain(line.kind.color(), line.text.clone()))
-                .collect(),
+            Some(Ok(patch)) if self.side_by_side => patch.split_lines(self.diff_scroll, height, width, self.diff_hscroll),
+            Some(Ok(patch)) => patch.unified_lines(self.diff_scroll, height, self.diff_hscroll),
             Some(Err(error)) => error_lines(error).collect(),
             None => vec![Line::plain(Color::DarkYellow, "loading...")],
         };
         // the file name first: the title is cut on the right when the path is long
         let name = key.1.rsplit('/').next().unwrap_or(&key.1);
         let view = if self.side_by_side { "split" } else { "unified" };
-        (format!("Diff ({}): {}  {}", view, name, key.1), lines)
+        let shifted = if self.diff_hscroll > 0 { format!(", col {}", self.diff_hscroll) } else { String::new() };
+        (format!("Diff ({}{}): {}  {}", view, shifted, name, key.1), lines)
     }
 
     fn detail_lines(&self) -> Vec<Line> {
@@ -595,6 +614,7 @@ impl ModeTrait for Mode {
         if key == Key::Char('v') && !self.filter.has_focus() {
             self.side_by_side = !self.side_by_side;
             self.diff_scroll = 0;
+            self.diff_hscroll = 0;
             return ModeStatus { pending_input: false };
         }
 
@@ -684,8 +704,8 @@ impl ModeTrait for Mode {
                 (name, left_help, right_help)
             }
             Focus::Diff => {
-                let left_help = "[up/down]scroll [pgup/pgdn]page [home/end]top/bottom [v]split/unified [left]back to files";
-                let right_help = "[tab/shift+tab]switch pane";
+                let left_help = "[up/down]scroll [left/right]sideways [pgup/pgdn]page [home/end]top/bottom [v]split/unified";
+                let right_help = "[left]back to files at the left edge [tab]switch";
                 (name, left_help, right_help)
             }
         }
