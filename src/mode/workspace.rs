@@ -12,7 +12,7 @@ use crate::{
         file_tree::{build_rows, TreeRow, TreeRowKind},
         *,
     },
-    platform::Key,
+    platform::{Key, MouseEvent, MouseKind},
     ui::{Color, Drawer, Layout, Line, Span},
 };
 
@@ -30,6 +30,9 @@ type Files = BackendResult<Arc<Vec<RevisionEntry>>>;
 
 // Most diffs kept. They are bigger than the file lists, and git makes one in a blink.
 const DIFF_CACHE_MAX_LEN: usize = 30;
+
+// Rows a turn of the mouse wheel moves.
+const WHEEL_ROWS: usize = 3;
 
 // Cells the code moves with one press of Left or Right in the diff pane.
 const HSCROLL_STEP: usize = 8;
@@ -492,6 +495,78 @@ impl Mode {
         ModeStatus { pending_input: key == Key::Left }
     }
 
+    // A click puts the keys on the pane under the mouse and selects the row; the wheel scrolls the
+    // pane under the mouse, it does not take the keys.
+    fn on_mouse(&mut self, ctx: &ModeContext, mouse: MouseEvent) -> ModeStatus {
+        let layout = Layout::new(ctx.viewport_size);
+
+        // while the filter text is typed the keys belong to it
+        if self.filter.has_focus() {
+            return ModeStatus { pending_input: true };
+        }
+
+        let pane = if layout.files.contains(mouse.x, mouse.y) {
+            Focus::Files
+        } else if layout.commits.contains(mouse.x, mouse.y) {
+            Focus::Commits
+        } else if layout.diff.contains(mouse.x, mouse.y) {
+            Focus::Diff
+        } else {
+            return ModeStatus { pending_input: false };
+        };
+
+        match mouse.kind {
+            MouseKind::ScrollUp | MouseKind::ScrollDown => {
+                // three rows a turn, as the terminals do
+                let key = if mouse.kind == MouseKind::ScrollUp { Key::Up } else { Key::Down };
+                for _ in 0..WHEEL_ROWS {
+                    match pane {
+                        Focus::Commits => self.on_key_commits(ctx, key),
+                        Focus::Files => self.on_key_files(ctx, key),
+                        Focus::Diff => self.on_key_diff(ctx, key),
+                    };
+                }
+            }
+            MouseKind::Press | MouseKind::DoublePress => {
+                self.focus = pane;
+                let double = mouse.kind == MouseKind::DoublePress;
+                match pane {
+                    Focus::Commits => {
+                        let rect = layout.commits;
+                        // the filter text takes the first row
+                        let first_row = if self.filter.is_filtering() { 1 } else { 0 };
+                        let row = rect.inner_row(mouse.x, mouse.y).and_then(|row| row.checked_sub(first_row));
+                        if let Some(row) = row {
+                            let index = self.select.scroll + row;
+                            if index < self.filter.visible_indices().len() {
+                                self.select.cursor = index;
+                            }
+                        }
+                    }
+                    Focus::Files => {
+                        let row = layout.files.inner_row(mouse.x, mouse.y).map(|row| self.file_select.scroll + row);
+                        if let Some(index) = row.filter(|&index| index < self.tree_rows.len()) {
+                            self.file_select.cursor = index;
+                            match &self.tree_rows[index].kind {
+                                // the second press of a double click would close what the first
+                                // one opened
+                                TreeRowKind::Dir { path, .. } if !double => {
+                                    let path = path.clone();
+                                    self.toggle_folder(path);
+                                }
+                                TreeRowKind::File { .. } if double => self.focus = Focus::Diff,
+                                _ => (),
+                            }
+                        }
+                    }
+                    Focus::Diff => (),
+                }
+            }
+        }
+
+        ModeStatus { pending_input: false }
+    }
+
     fn commit_lines(&self, height: usize) -> Vec<Line> {
         let mut lines = Vec::new();
 
@@ -676,10 +751,11 @@ impl ModeTrait for Mode {
         }
 
         let before = self.selected_source();
-        let status = match self.focus {
-            Focus::Commits => self.on_key_commits(ctx, key),
-            Focus::Files => self.on_key_files(ctx, key),
-            Focus::Diff => self.on_key_diff(ctx, key),
+        let status = match (key, self.focus) {
+            (Key::Mouse(mouse), _) => self.on_mouse(ctx, mouse),
+            (_, Focus::Commits) => self.on_key_commits(ctx, key),
+            (_, Focus::Files) => self.on_key_files(ctx, key),
+            (_, Focus::Diff) => self.on_key_diff(ctx, key),
         };
 
         // Coming to the uncommitted changes (or marking a base while on them): look at the working

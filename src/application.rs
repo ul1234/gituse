@@ -49,6 +49,13 @@ impl Application {
     }
 
     pub fn on_key(&mut self, ctx: &ModeContext, key: Key) -> bool {
+        // only the workspace knows what to do with the mouse
+        if let Key::Mouse(_) = key {
+            if self.mode.mode_kind() != ModeKind::Workspace {
+                return true;
+            }
+        }
+
         let status = self.current_mode().on_key(ctx, key);
 
         if !status.pending_input {

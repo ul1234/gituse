@@ -14,11 +14,12 @@ use winapi::{
         processenv::GetStdHandle,
         winbase::{FILE_TYPE_CHAR, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         wincon::{
-            GetConsoleScreenBufferInfo, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
+            GetConsoleScreenBufferInfo, DOUBLE_CLICK, ENABLE_EXTENDED_FLAGS, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_OUTPUT,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT, FROM_LEFT_1ST_BUTTON_PRESSED, MOUSE_WHEELED,
         },
         wincontypes::{
-            KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, SHIFT_PRESSED,
-            WINDOW_BUFFER_SIZE_EVENT,
+            KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, MOUSE_EVENT, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
+            SHIFT_PRESSED, WINDOW_BUFFER_SIZE_EVENT,
         },
         winnt::HANDLE,
         winuser::{
@@ -27,6 +28,24 @@ use winapi::{
         },
     },
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MouseKind {
+    // left button down
+    Press,
+    // second left button down of a double click
+    DoublePress,
+    ScrollUp,
+    ScrollDown,
+}
+
+/// A mouse button or wheel event. (x, y) is the cell, counted from 0 at the top left of the screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MouseEvent {
+    pub kind: MouseKind,
+    pub x: u16,
+    pub y: u16,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
@@ -47,6 +66,8 @@ pub enum Key {
     Char(char),
     Ctrl(char),
     Esc,
+    // comes only on Windows for now
+    Mouse(MouseEvent),
 }
 impl Key {
     pub fn is_submit(&self) -> bool {
@@ -428,7 +449,10 @@ impl Platform {
             return None;
         }
 
-        let input_handle_original_mode = Self::swap_console_mode(input_handle, ENABLE_WINDOW_INPUT);
+        // The mouse is read by the program, not used by the console to select text: that is why
+        // the quick edit flag is left out (it needs ENABLE_EXTENDED_FLAGS to take effect).
+        let input_handle_original_mode =
+            Self::swap_console_mode(input_handle, ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS);
         let output_handle_original_mode =
             Self::swap_console_mode(output_handle, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
 
@@ -568,6 +592,23 @@ impl PlatformEventReader {
                     for _ in 0..repeat_count {
                         keys.push(key);
                     }
+                }
+                MOUSE_EVENT => {
+                    let event = unsafe { event.Event.MouseEvent() };
+                    let (x, y) = (event.dwMousePosition.X.max(0) as u16, event.dwMousePosition.Y.max(0) as u16);
+
+                    // Moves are not reported. A button event has no flag, or the double click
+                    // flag on the second press; releases come with the button bit cleared. The
+                    // wheel turns are in the flag, the direction is the sign of the high word.
+                    let left_down = event.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED != 0;
+                    let kind = match event.dwEventFlags {
+                        0 if left_down => MouseKind::Press,
+                        DOUBLE_CLICK if left_down => MouseKind::DoublePress,
+                        MOUSE_WHEELED if (event.dwButtonState >> 16) as i16 > 0 => MouseKind::ScrollUp,
+                        MOUSE_WHEELED => MouseKind::ScrollDown,
+                        _ => continue,
+                    };
+                    keys.push(Key::Mouse(MouseEvent { kind, x, y }));
                 }
                 WINDOW_BUFFER_SIZE_EVENT => {
                     let size = unsafe { event.Event.WindowBufferSizeEvent().dwSize };

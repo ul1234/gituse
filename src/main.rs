@@ -65,6 +65,8 @@ fn main() {
         stdout.write_all(ui::END_TITLE_CODE).unwrap();
         stdout.write_all(ui::ENTER_ALTERNATE_BUFFER_CODE).unwrap();
         stdout.write_all(ui::HIDE_CURSOR_CODE).unwrap();
+        #[cfg(windows)]
+        stdout.write_all(ui::ENABLE_MOUSE_CODE).unwrap();
         stdout.flush().unwrap();
     }
 
@@ -75,6 +77,8 @@ fn main() {
         let mut stdout = stdout.lock();
 
         stdout.write_all(ui::RESET_STYLE_CODE).unwrap();
+        #[cfg(windows)]
+        stdout.write_all(ui::DISABLE_MOUSE_CODE).unwrap();
         stdout.write_all(ui::SHOW_CURSOR_CODE).unwrap();
         stdout.write_all(ui::EXIT_ALTERNATE_BUFFER_CODE).unwrap();
         stdout.flush().unwrap();

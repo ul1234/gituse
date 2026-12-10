@@ -8,6 +8,11 @@ pub const RESERVED_LINES_COUNT: usize = HEADER_LINE_COUNT + 1;
 
 pub static ENTER_ALTERNATE_BUFFER_CODE: &[u8] = b"\x1b[?1049h";
 pub static EXIT_ALTERNATE_BUFFER_CODE: &[u8] = b"\x1b[?1049l";
+// Ask the terminal to send mouse presses and the wheel (1000) with the numbers as text (1006).
+// The console would also ask for them when its mouse input flag is set, but not every terminal
+// that hosts it passes that on.
+pub static ENABLE_MOUSE_CODE: &[u8] = b"[?1000h[?1006h";
+pub static DISABLE_MOUSE_CODE: &[u8] = b"[?1006l[?1000l";
 pub static HIDE_CURSOR_CODE: &[u8] = b"\x1b[?25l";
 pub static SHOW_CURSOR_CODE: &[u8] = b"\x1b[?25h";
 pub static RESET_STYLE_CODE: &[u8] = b"\x1b[0;49m";
@@ -94,6 +99,21 @@ impl Rect {
     /// Height of the area inside the border.
     pub fn inner_height(&self) -> usize {
         (self.h as usize).saturating_sub(2)
+    }
+
+    /// True when the cell is in the rectangle, the border included.
+    pub fn contains(&self, x: u16, y: u16) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    /// Row inside the border (0 is the first one) of a cell, None on the border.
+    pub fn inner_row(&self, x: u16, y: u16) -> Option<usize> {
+        let inside = x > self.x && x + 1 < self.x + self.w && y > self.y && y + 1 < self.y + self.h;
+        if inside {
+            Some((y - self.y - 1) as usize)
+        } else {
+            None
+        }
     }
 }
 
@@ -664,5 +684,25 @@ impl Drawer {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_cells_map_to_rows_inside_the_border() {
+        let rect = Rect { x: 10, y: 2, w: 20, h: 6 };
+        assert!(rect.contains(10, 2) && rect.contains(29, 7));
+        assert!(!rect.contains(30, 2) && !rect.contains(10, 8) && !rect.contains(9, 2));
+
+        // the border has no row, the first cell inside is row 0
+        assert_eq!(rect.inner_row(10, 3), None);
+        assert_eq!(rect.inner_row(11, 2), None);
+        assert_eq!(rect.inner_row(11, 3), Some(0));
+        assert_eq!(rect.inner_row(28, 6), Some(3));
+        assert_eq!(rect.inner_row(29, 6), None);
+        assert_eq!(rect.inner_row(28, 7), None);
     }
 }
