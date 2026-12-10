@@ -14,6 +14,26 @@ pub type BackendResult<T> = std::result::Result<T, String>;
 /// commit that is already reachable from it, and the merge commits that brought it in.
 pub const BASE_BRANCH: &str = "origin/lte_cue_system_int";
 
+/// Hash of the virtual first entry of the commit list, the uncommitted changes. It is no hex, so
+/// it can not be the hash of a commit.
+pub const WORKTREE_HASH: &str = "worktree";
+
+/// Two states of the repository to compare. The file list and the file diffs are made for one.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum DiffSource {
+    /// A commit against its first parent.
+    Commit(String),
+    /// What changed from the first revision to the second one.
+    Range(String, String),
+    /// The working tree (staged, unstaged and new files) against a revision, HEAD when None.
+    Worktree(Option<String>),
+}
+impl DiffSource {
+    pub fn is_worktree(&self) -> bool {
+        matches!(self, Self::Worktree(_))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum FileStatus {
     Modified,
@@ -109,6 +129,23 @@ pub struct LogEntry {
     pub refs: String,
     pub message: String,
 }
+impl LogEntry {
+    /// The entry that stands for the uncommitted changes, on top of the commit list.
+    pub fn worktree() -> Self {
+        Self {
+            graph: String::new(),
+            hash: WORKTREE_HASH.to_owned(),
+            date: String::new(),
+            author: String::new(),
+            refs: String::new(),
+            message: "uncommitted changes".to_owned(),
+        }
+    }
+
+    pub fn is_worktree(&self) -> bool {
+        self.hash == WORKTREE_HASH
+    }
+}
 impl FilterEntry for LogEntry {
     fn fuzzy_matches(&self, pattern: &str) -> bool {
         fuzzy_matches(&self.message, pattern)
@@ -180,10 +217,10 @@ pub trait Backend: 'static + Send + Sync {
     fn stash_drop(&self, id: usize) -> BackendResult<()>;
 
     fn revision_details(&self, revision: &str) -> BackendResult<RevisionInfo>;
-    /// Files changed by one commit (against its first parent for a merge commit).
-    fn changed_files(&self, revision: &str) -> BackendResult<Vec<RevisionEntry>>;
-    /// Patch of one file of a commit (against its first parent for a merge commit).
-    fn file_diff(&self, revision: &str, path: &str) -> BackendResult<String>;
+    /// Files that differ in `source` (for a commit, against its first parent).
+    fn changed_files(&self, source: &DiffSource) -> BackendResult<Vec<RevisionEntry>>;
+    /// Patch of one of those files.
+    fn file_diff(&self, source: &DiffSource, path: &str) -> BackendResult<String>;
 
     fn branches(&self) -> BackendResult<Vec<BranchEntry>>;
     fn new_branch(&self, name: &str) -> BackendResult<()>;
@@ -207,13 +244,22 @@ impl Process {
     }
 
     pub fn wait(self) -> BackendResult<String> {
+        self.wait_for(&[0])
+    }
+
+    /// Same as `wait` for "git diff --no-index", which exits with 1 when the files differ.
+    pub fn wait_diff(self) -> BackendResult<String> {
+        self.wait_for(&[0, 1])
+    }
+
+    fn wait_for(self, success_codes: &[i32]) -> BackendResult<String> {
         let output = match self.0.wait_with_output() {
             Ok(output) => output,
             Err(error) => return Err(format!("could not wait for process: {}", error)),
         };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        if output.status.success() {
+        if output.status.code().map_or(false, |code| success_codes.contains(&code)) {
             Ok(stdout.into())
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);

@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    backend::{Backend, BackendResult, FileStatus, LogEntry, RevisionEntry, BASE_BRANCH},
+    backend::{Backend, BackendResult, DiffSource, FileStatus, LogEntry, RevisionEntry, BASE_BRANCH},
     mode::{
         file_diff::{parse_diff, Patch},
         file_tree::{build_rows, TreeRow, TreeRowKind},
@@ -34,14 +34,14 @@ const DIFF_CACHE_MAX_LEN: usize = 30;
 // Cells the code moves with one press of Left or Right in the diff pane.
 const HSCROLL_STEP: usize = 8;
 
-// A diff is identified by the commit hash and the path of the file.
-type DiffKey = (String, String);
+// A diff is identified by what is compared and the path of the file.
+type DiffKey = (DiffSource, String);
 type FileDiff = BackendResult<Arc<Patch>>;
 
 pub enum Response {
     Refresh(BackendResult<(usize, Vec<LogEntry>)>),
-    // the changed files of one commit (identified by its hash)
-    Files(String, BackendResult<Vec<RevisionEntry>>),
+    // the changed files of one source
+    Files(DiffSource, BackendResult<Vec<RevisionEntry>>),
     // the diff of one file of one commit
     Diff(DiffKey, BackendResult<Patch>),
 }
@@ -98,13 +98,17 @@ pub struct Mode {
     // true when git has no more commits to give, so the cursor at the end does not ask again
     all_loaded: bool,
 
-    // changed files already known, by commit hash
-    files_cache: HashMap<String, Files>,
-    // hash of the commit whose files git is being asked for. One request at a time: when a fast
-    // cursor passes many commits only the one it stops on is asked for after the current answer.
-    files_pending: Option<String>,
-    // commit the rows of the tree belong to, empty when the tree is empty
-    tree_hash: String,
+    // hash of the commit marked as the base of a comparison: the files and diffs then show what
+    // changed from it to the commit under the cursor
+    marked: Option<String>,
+
+    // changed files already known
+    files_cache: HashMap<DiffSource, Files>,
+    // source whose files git is being asked for. One request at a time: when a fast cursor
+    // passes many commits only the one it stops on is asked for after the current answer.
+    files_pending: Option<DiffSource>,
+    // source the rows of the tree belong to, None when the tree is empty
+    tree_source: Option<DiffSource>,
     // folders the user closed (full paths)
     collapsed: HashSet<String>,
     tree_rows: Vec<TreeRow>,
@@ -148,9 +152,34 @@ impl Mode {
     }
 
     // Hash of the commit under the cursor. The graph lines that git prints between commits have
-    // no hash, they are not commits.
-    fn selected_hash(&self) -> Option<&str> {
-        self.selected_entry().map(|e| e.hash.as_str()).filter(|hash| !hash.is_empty())
+    // no hash, they are not commits, and the uncommitted changes are no commit either.
+    fn selected_commit(&self) -> Option<&str> {
+        self.selected_entry().filter(|e| !e.is_worktree()).map(|e| e.hash.as_str()).filter(|hash| !hash.is_empty())
+    }
+
+    // What the file tree and the diff show for the row under the cursor: the commit alone, the
+    // changes from the marked commit to it, or the uncommitted changes.
+    fn selected_source(&self) -> Option<DiffSource> {
+        let entry = self.selected_entry()?;
+        if entry.is_worktree() {
+            return Some(DiffSource::Worktree(self.marked.clone()));
+        }
+
+        let hash = self.selected_commit()?.to_owned();
+        match &self.marked {
+            Some(marked) if *marked != hash => Some(DiffSource::Range(marked.clone(), hash)),
+            _ => Some(DiffSource::Commit(hash)),
+        }
+    }
+
+    // Words for the title of the file pane: what the files are the changes of.
+    fn source_label(&self) -> String {
+        match self.selected_source() {
+            Some(DiffSource::Range(from, to)) => format!(" {}..{}", from, to),
+            Some(DiffSource::Worktree(None)) => " uncommitted".to_owned(),
+            Some(DiffSource::Worktree(Some(from))) => format!(" {}..uncommitted", from),
+            _ => String::new(),
+        }
     }
 
     // Background of the row under the cursor: it stays visible in a pane that has no focus, but dimmer.
@@ -164,14 +193,14 @@ impl Mode {
 
     // The files the tree shows.
     fn tree_entries(&self) -> &[RevisionEntry] {
-        match self.files_cache.get(&self.tree_hash) {
+        match self.tree_source.as_ref().and_then(|source| self.files_cache.get(source)) {
             Some(Ok(entries)) => entries.as_slice(),
             _ => &[],
         }
     }
 
     fn clear_tree(&mut self) {
-        self.tree_hash.clear();
+        self.tree_source = None;
         self.tree_rows.clear();
         self.file_select = SelectMenu::default();
     }
@@ -190,20 +219,26 @@ impl Mode {
         self.rebuild_tree();
     }
 
-    // Keep the file tree in step with the commit under the cursor: show its files when they are
+    // Forget what is known about the working tree, it changes while the program runs.
+    fn forget_worktree(&mut self) {
+        self.files_cache.retain(|source, _| !source.is_worktree());
+        self.diff_cache.retain(|(source, _), _| !source.is_worktree());
+    }
+
+    // Keep the file tree in step with the row under the cursor: show its files when they are
     // known, else ask git for them.
     fn sync_files(&mut self, ctx: &ModeContext) {
-        let hash = match self.selected_hash() {
-            Some(hash) => hash.to_owned(),
+        let source = match self.selected_source() {
+            Some(source) => source,
             None => {
                 self.clear_tree();
                 return;
             }
         };
 
-        if self.files_cache.contains_key(&hash) {
-            if self.tree_hash != hash {
-                self.tree_hash = hash;
+        if self.files_cache.contains_key(&source) {
+            if self.tree_source.as_ref() != Some(&source) {
+                self.tree_source = Some(source);
                 self.collapsed.clear();
                 self.file_select = SelectMenu::default();
                 self.rebuild_tree();
@@ -219,11 +254,11 @@ impl Mode {
         // not known yet: the tree stays empty until the answer comes
         self.clear_tree();
         if self.files_pending.is_none() {
-            self.files_pending = Some(hash.clone());
+            self.files_pending = Some(source.clone());
             let ctx = ctx.clone();
             thread::spawn(move || {
-                let result = ctx.backend.changed_files(&hash);
-                ctx.event_sender.send_response(ModeResponse::Workspace(Response::Files(hash, result)));
+                let result = ctx.backend.changed_files(&source);
+                ctx.event_sender.send_response(ModeResponse::Workspace(Response::Files(source, result)));
             });
         }
     }
@@ -231,8 +266,8 @@ impl Mode {
     // The file whose diff the right pane shows: the file under the cursor of the tree.
     fn diff_target(&self) -> Option<DiffKey> {
         match self.tree_rows.get(self.file_select.cursor) {
-            Some(TreeRow { kind: TreeRowKind::File { path, .. }, .. }) if !self.tree_hash.is_empty() => {
-                Some((self.tree_hash.clone(), path.clone()))
+            Some(TreeRow { kind: TreeRowKind::File { path, .. }, .. }) => {
+                self.tree_source.clone().map(|source| (source, path.clone()))
             }
             _ => None,
         }
@@ -306,7 +341,8 @@ impl Mode {
         let at_last_entry = current_entry_index.map(|i| i + 1 == self.entries.len()).unwrap_or(false);
         if matches!(self.state, State::Idle) && !self.all_loaded && at_last_entry {
             self.state = State::Waiting(WaitOperation::Refresh);
-            let start = self.entries.len();
+            // the first row is the working tree, git does not know it
+            let start = self.entries.len() - 1;
             let base = self.base();
             let ctx = ctx.clone();
             thread::spawn(move || {
@@ -315,9 +351,11 @@ impl Mode {
             });
         }
 
+        // the commit under the cursor, None on the row of the uncommitted changes
+        let current_commit = self.selected_commit().map(str::to_owned);
+
         if let Key::Enter = key {
-            if let Some(i) = current_entry_index {
-                let hash = self.entries[i].hash.clone();
+            if let Some(hash) = current_commit {
                 ctx.event_sender
                     .send_mode_change(ModeKind::RevisionDetails, ModeChangeInfo::revision(ModeKind::Workspace, hash));
             }
@@ -337,16 +375,14 @@ impl Mode {
                     request(ctx, self.base(), |_| Ok(()));
                 }
                 Key::Char('c') => {
-                    if let Some(i) = current_entry_index {
+                    if let Some(revision) = current_commit {
                         self.state = State::Waiting(WaitOperation::Checkout);
-                        let revision = self.entries[i].hash.clone();
                         request(ctx, self.base(), move |b| b.checkout(&revision));
                     }
                 }
                 Key::Char('r') => {
-                    if let Some(i) = current_entry_index {
+                    if let Some(revision) = current_commit {
                         self.state = State::Waiting(WaitOperation::Reset);
-                        let revision = self.entries[i].hash.clone();
                         request(ctx, self.base(), move |b| b.reset(&revision));
                     }
                 }
@@ -354,10 +390,15 @@ impl Mode {
                     self.state = State::Waiting(WaitOperation::Reset);
                     request(ctx, self.base(), move |b| b.reset(""));
                 }
+                // mark the commit as the base of a comparison, or take the mark away
                 Key::Char('m') => {
-                    if let Some(i) = current_entry_index {
+                    if let Some(hash) = current_commit {
+                        self.marked = if self.marked.as_ref() == Some(&hash) { None } else { Some(hash) };
+                    }
+                }
+                Key::Char('M') => {
+                    if let Some(revision) = current_commit {
                         self.state = State::Waiting(WaitOperation::Merge);
-                        let revision = self.entries[i].hash.clone();
                         request(ctx, self.base(), move |b| b.merge(&revision));
                     }
                 }
@@ -466,6 +507,9 @@ impl Mode {
             let color = |color: Color| if hovered { Color::White } else { color };
 
             let mut spans = Vec::new();
+            if self.marked.as_deref() == Some(entry.hash.as_str()) {
+                spans.push(Span::new(color(Color::DarkGreen), "[base] "));
+            }
             if !entry.graph.is_empty() {
                 spans.push(Span::new(color(Color::White), format!("{} ", entry.graph)));
             }
@@ -478,7 +522,8 @@ impl Mode {
             lines.push(Line::new(if hovered { cursor_bg } else { Color::Black }, spans));
         }
 
-        if self.entries.is_empty() {
+        // the row of the uncommitted changes is always there, it is no commit
+        if self.entries.iter().all(LogEntry::is_worktree) {
             let text = match self.state {
                 State::Idle => "no commits",
                 State::Waiting(_) => "working...",
@@ -494,8 +539,8 @@ impl Mode {
 
         if self.tree_rows.is_empty() {
             // say why there is nothing to show
-            if let Some(hash) = self.selected_hash() {
-                match self.files_cache.get(hash) {
+            if let Some(source) = self.selected_source() {
+                match self.files_cache.get(&source) {
                     Some(Ok(_)) => lines.push(Line::plain(Color::DarkGray, "no files")),
                     Some(Err(error)) => lines.extend(error_lines(error)),
                     None => lines.push(Line::plain(Color::DarkYellow, "loading...")),
@@ -554,6 +599,11 @@ impl Mode {
         let mut lines = Vec::new();
 
         if let Some(entry) = self.selected_entry() {
+            if entry.is_worktree() {
+                lines.push(Line::plain(Color::DarkYellow, "Uncommitted changes"));
+                lines.push(Line::plain(Color::DarkGray, "staged, not staged and new files, against HEAD or the base commit"));
+                return lines;
+            }
             lines.push(Line::plain(Color::DarkYellow, format!("commit {}", entry.hash)));
             lines.push(Line::plain(Color::DarkGreen, format!("Author: {}", entry.author)));
             lines.push(Line::plain(Color::DarkBlue, format!("Date:   {}", entry.date)));
@@ -618,11 +668,18 @@ impl ModeTrait for Mode {
             return ModeStatus { pending_input: false };
         }
 
+        let before = self.selected_source();
         let status = match self.focus {
             Focus::Commits => self.on_key_commits(ctx, key),
             Focus::Files => self.on_key_files(ctx, key),
             Focus::Diff => self.on_key_diff(ctx, key),
         };
+
+        // Coming to the uncommitted changes (or marking a base while on them): look at the working
+        // tree again, files may have been saved since the last time.
+        if self.selected_source() != before && self.selected_entry().map_or(false, LogEntry::is_worktree) {
+            self.forget_worktree();
+        }
 
         // the cursor may have moved to another commit or file, or the list was cleared
         self.sync(ctx);
@@ -637,12 +694,25 @@ impl ModeTrait for Mode {
                 self.error.clear();
                 self.state = State::Idle;
 
+                // the working tree may have changed since it was looked at
+                self.forget_worktree();
+
                 match result {
                     Ok((start_index, entries)) => {
                         // a short page means git has nothing more
                         self.all_loaded = entries.len() < PAGE_SIZE;
-                        self.entries.truncate(start_index);
+
+                        // The first row is the uncommitted changes, the commits follow it. The
+                        // first time the list is filled the cursor starts on the newest commit.
+                        let first_load = self.entries.is_empty();
+                        self.entries.truncate(start_index + 1);
+                        if self.entries.is_empty() {
+                            self.entries.push(LogEntry::worktree());
+                        }
                         self.entries.extend(entries);
+                        if first_load && self.entries.len() > 1 {
+                            self.select.cursor = 1;
+                        }
                     }
                     Err(error) => {
                         self.entries.clear();
@@ -694,7 +764,7 @@ impl ModeTrait for Mode {
 
         match self.focus {
             Focus::Commits => {
-                let left_help = "[c]checkout [enter]details [f]fetch [p]pull [P]push [g]gerrit [r]reset [R]reset to remote";
+                let left_help = "[m]mark base [c]checkout [enter]details [f]fetch [p]pull [P]push [g]gerrit [r]reset [R]reset to remote [M]merge";
                 let right_help = "[tab/shift+tab]switch pane [o]mine/all [arrows]move [ctrl+f]filter";
                 (name, left_help, right_help)
             }
@@ -715,10 +785,12 @@ impl ModeTrait for Mode {
         let layout = Layout::new(drawer.viewport_size);
 
         let file_count = self.tree_entries().len();
-        let title = if file_count > 0 { format!("Files ({})", file_count) } else { "Files".to_owned() };
+        let label = self.source_label();
+        let title = if file_count > 0 { format!("Files{} ({})", label, file_count) } else { format!("Files{}", label) };
         drawer.pane(layout.files, &title, self.focus == Focus::Files, &self.file_lines(layout.files.inner_height()));
 
-        let title = format!("Commits [{}]", if self.show_all { "all" } else { "mine" });
+        let base = self.marked.as_ref().map(|marked| format!(" base:{}", marked)).unwrap_or_default();
+        let title = format!("Commits [{}]{}", if self.show_all { "all" } else { "mine" }, base);
         drawer.pane(layout.commits, &title, self.focus == Focus::Commits, &self.commit_lines(layout.commits.inner_height()));
 
         let (title, lines) = self.diff_pane(layout.diff.inner_width(), layout.diff.inner_height());

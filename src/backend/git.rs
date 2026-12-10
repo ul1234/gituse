@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    Backend, BackendResult, BranchEntry, FileStatus, LogEntry, Process, RevisionEntry, RevisionInfo, StashEntry, StatusInfo,
-    TagEntry,
+    Backend, BackendResult, BranchEntry, DiffSource, FileStatus, LogEntry, Process, RevisionEntry, RevisionInfo, StashEntry,
+    StatusInfo, TagEntry,
 };
 
 //use crate::tool;
@@ -318,24 +318,63 @@ impl Backend for Git {
         Ok(RevisionInfo { message, entries })
     }
 
-    fn changed_files(&self, revision: &str) -> BackendResult<Vec<RevisionEntry>> {
-        // "git show" also handles the root commit and shows a merge commit against its first
-        // parent. The empty format drops the commit message, -z gives "status NUL name NUL".
-        let output =
-            Process::spawn("git", &["show", "--first-parent", "--format=", "--name-status", "--no-renames", "-z", revision])?
-                .wait()?;
+    fn changed_files(&self, source: &DiffSource) -> BackendResult<Vec<RevisionEntry>> {
+        // -z gives "status NUL name NUL"
+        let output = match source {
+            // "git show" also handles the root commit and shows a merge commit against its first
+            // parent. The empty format drops the commit message.
+            DiffSource::Commit(revision) => Process::spawn(
+                "git",
+                &["show", "--first-parent", "--format=", "--name-status", "--no-renames", "-z", revision],
+            )?
+            .wait()?,
+            DiffSource::Range(from, to) => {
+                Process::spawn("git", &["diff", "--name-status", "--no-renames", "-z", from, to, "--"])?.wait()?
+            }
+            DiffSource::Worktree(base) => {
+                // "git diff" does not know the new files that are not added yet: ask for them
+                // too. Both git processes run at the same time.
+                let base = base.as_deref().unwrap_or("HEAD");
+                let tracked = Process::spawn("git", &["diff", "--name-status", "--no-renames", "-z", base, "--"])?;
+                let untracked = Process::spawn("git", &["ls-files", "--others", "--exclude-standard", "-z"])?;
+
+                let mut entries = parse_name_status(&tracked.wait()?);
+                let untracked = untracked.wait()?;
+                let names = untracked.split('\0').filter(|name| !name.is_empty());
+                entries.extend(names.map(|name| RevisionEntry::new(name.into(), FileStatus::Untracked)));
+                return Ok(entries);
+            }
+        };
         Ok(parse_name_status(&output))
     }
 
-    fn file_diff(&self, revision: &str, path: &str) -> BackendResult<String> {
-        // Same options as `changed_files`, so the patch is against the same parent as the file
+    fn file_diff(&self, source: &DiffSource, path: &str) -> BackendResult<String> {
+        // Same options as `changed_files`, so the patch is against the same side as the file
         // list. --no-color and --no-ext-diff keep a user config from adding escapes or running
         // another tool.
-        Process::spawn(
-            "git",
-            &["show", "--first-parent", "--format=", "--no-renames", "--no-color", "--no-ext-diff", revision, "--", path],
-        )?
-        .wait()
+        match source {
+            DiffSource::Commit(revision) => Process::spawn(
+                "git",
+                &["show", "--first-parent", "--format=", "--no-renames", "--no-color", "--no-ext-diff", revision, "--", path],
+            )?
+            .wait(),
+            DiffSource::Range(from, to) => {
+                Process::spawn("git", &["diff", "--no-renames", "--no-color", "--no-ext-diff", from, to, "--", path])?.wait()
+            }
+            DiffSource::Worktree(base) => {
+                let base = base.as_deref().unwrap_or("HEAD");
+                let patch =
+                    Process::spawn("git", &["diff", "--no-renames", "--no-color", "--no-ext-diff", base, "--", path])?
+                        .wait()?;
+                if !patch.is_empty() {
+                    return Ok(patch);
+                }
+                // no change against the revision: the file is new and not added yet, show all of
+                // it as added
+                Process::spawn("git", &["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", path])?
+                    .wait_diff()
+            }
+        }
     }
 
     fn branches(&self) -> BackendResult<Vec<BranchEntry>> {
