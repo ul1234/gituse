@@ -62,6 +62,8 @@ pub struct Patch {
     number_width: usize,
     // cells of the longest line of code, to know how far the view can be scrolled to the right
     max_code_width: usize,
+    // same for the longest hunk header ("@@ -1,2 +1,3 @@ function name"), which scrolls too
+    max_hunk_width: usize,
 }
 impl Patch {
     fn new(unified: Vec<DiffLine>) -> Self {
@@ -81,7 +83,13 @@ impl Patch {
             .map(|line| line.text.chars().skip(1).map(char_width).sum())
             .max()
             .unwrap_or(0);
-        Self { unified, split, number_width: max_no.to_string().len(), max_code_width }
+        let max_hunk_width = unified
+            .iter()
+            .filter(|line| line.kind == DiffKind::Hunk)
+            .map(|line| line.text.chars().map(char_width).sum())
+            .max()
+            .unwrap_or(0);
+        Self { unified, split, number_width: max_no.to_string().len(), max_code_width, max_hunk_width }
     }
 
     /// How many cells the code can be scrolled to the right in a pane `width` cells wide: up to
@@ -89,7 +97,10 @@ impl Patch {
     pub fn max_hscroll(&self, split: bool, width: usize) -> usize {
         let visible =
             if split { side_widths(width).0.saturating_sub(self.number_width + 1) } else { width.saturating_sub(1) };
-        self.max_code_width.saturating_sub(visible)
+        let code = self.max_code_width.saturating_sub(visible);
+        // a hunk header takes the whole width
+        let hunk = self.max_hunk_width.saturating_sub(width);
+        code.max(hunk)
     }
 
     /// Rows of the unified view. The code is shifted `hscroll` cells to the left, the +/- in
@@ -102,6 +113,8 @@ impl Patch {
                     let (prefix, code) = line.text.split_at(line.text.chars().next().map_or(0, char::len_utf8));
                     format!("{}{}", prefix, skip_cells(code, hscroll))
                 }
+                // the whole header moves, it has no +/- in front
+                DiffKind::Hunk if hscroll > 0 => skip_cells(&line.text, hscroll),
                 _ => line.text.clone(),
             };
             lines.push(Line::plain(line.kind.color(), text));
@@ -118,6 +131,7 @@ impl Patch {
         let mut lines = Vec::new();
         for row in self.split.iter().skip(scroll).take(height) {
             let line = match row {
+                SplitRow::Full(DiffKind::Hunk, text) => Line::plain(DiffKind::Hunk.color(), skip_cells(text, hscroll)),
                 SplitRow::Full(kind, text) => Line::plain(kind.color(), text.clone()),
                 SplitRow::Pair(old, new) => {
                     let mut spans = self.cell_spans(old, left_w, hscroll);
@@ -376,10 +390,13 @@ mod tests {
 
         let patch = parse_diff("@@ -1 +1 @@\n+abcdef\n");
         assert_eq!(patch.unified_lines(0, 5, 2)[1].spans[0].text, "+cdef");
+        assert_eq!(patch.unified_lines(0, 5, 2)[0].spans[0].text, " -1 +1 @@");
         let split = patch.split_lines(0, 5, 21, 2);
         assert!(split[1].spans.iter().any(|s| s.text.starts_with("cdef")));
         // longest code is 6 cells; 20 wide split leaves 9-2=7 for the code of a side
-        assert_eq!(patch.max_hscroll(false, 4), 3);
+        // ... and the hunk header "@@ -1 +1 @@" is 11 cells, it limits when the pane is narrower
+        assert_eq!(patch.max_hscroll(false, 4), 7);
+        assert_eq!(patch.max_hscroll(false, 8), 3);
         assert_eq!(patch.max_hscroll(true, 21), 0);
     }
 
