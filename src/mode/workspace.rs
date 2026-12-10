@@ -8,6 +8,7 @@ use std::{
 use crate::{
     backend::{Backend, BackendResult, FileStatus, LogEntry, RevisionEntry, BASE_BRANCH},
     mode::{
+        file_diff::{parse_diff, DiffLine},
         file_tree::{build_rows, TreeRow, TreeRowKind},
         *,
     },
@@ -27,10 +28,19 @@ const FILES_CACHE_MAX_LEN: usize = 50;
 // another screen is entered does not copy the lists.
 type Files = BackendResult<Arc<Vec<RevisionEntry>>>;
 
+// Most diffs kept. They are bigger than the file lists, and git makes one in a blink.
+const DIFF_CACHE_MAX_LEN: usize = 30;
+
+// A diff is identified by the commit hash and the path of the file.
+type DiffKey = (String, String);
+type FileDiff = BackendResult<Arc<Vec<DiffLine>>>;
+
 pub enum Response {
     Refresh(BackendResult<(usize, Vec<LogEntry>)>),
     // the changed files of one commit (identified by its hash)
     Files(String, BackendResult<Vec<RevisionEntry>>),
+    // the diff of one file of one commit
+    Diff(DiffKey, BackendResult<Vec<DiffLine>>),
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +70,7 @@ impl Default for State {
 enum Focus {
     Commits,
     Files,
+    Diff,
 }
 impl Default for Focus {
     fn default() -> Self {
@@ -68,7 +79,8 @@ impl Default for Focus {
 }
 
 /// The main screen: files on the left top, commits on the left bottom, the diff on the right.
-/// For now the right pane shows the details of the commit under the cursor.
+/// The right pane shows the diff of the file under the cursor of the tree, or the details of the
+/// commit when the cursor is not on a file.
 #[derive(Default, Clone, Debug)]
 pub struct Mode {
     state: State,
@@ -94,6 +106,15 @@ pub struct Mode {
     collapsed: HashSet<String>,
     tree_rows: Vec<TreeRow>,
     file_select: SelectMenu,
+
+    // diffs already known
+    diff_cache: HashMap<DiffKey, FileDiff>,
+    // diff git is being asked for, one at a time like the file lists
+    diff_pending: Option<DiffKey>,
+    // diff the right pane was last pointed at, to start from the top when it changes
+    diff_shown: Option<DiffKey>,
+    // first row of the diff that is drawn
+    diff_scroll: usize,
 }
 impl Mode {
     // The base branch to hide, None when the whole history is shown.
@@ -179,6 +200,11 @@ impl Mode {
                 self.collapsed.clear();
                 self.file_select = SelectMenu::default();
                 self.rebuild_tree();
+
+                // start on the first file, so the diff pane has something to show at once
+                let first_file = self.tree_rows.iter().position(|row| matches!(row.kind, TreeRowKind::File { .. }));
+                self.file_select.cursor = first_file.unwrap_or(0);
+                self.file_select.show_cursor(Layout::new(ctx.viewport_size).files.inner_height());
             }
             return;
         }
@@ -193,6 +219,56 @@ impl Mode {
                 ctx.event_sender.send_response(ModeResponse::Workspace(Response::Files(hash, result)));
             });
         }
+    }
+
+    // The file whose diff the right pane shows: the file under the cursor of the tree.
+    fn diff_target(&self) -> Option<DiffKey> {
+        match self.tree_rows.get(self.file_select.cursor) {
+            Some(TreeRow { kind: TreeRowKind::File { path, .. }, .. }) if !self.tree_hash.is_empty() => {
+                Some((self.tree_hash.clone(), path.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    // Rows of the diff that is shown, 0 when there is none.
+    fn diff_len(&self) -> usize {
+        match self.diff_target().and_then(|key| self.diff_cache.get(&key)) {
+            Some(Ok(lines)) => lines.len(),
+            _ => 0,
+        }
+    }
+
+    // Keep the diff pane in step with the file under the cursor, like `sync_files` does for the
+    // tree: ask git only when the diff is not known and no other request is running.
+    fn sync_diff(&mut self, ctx: &ModeContext) {
+        let key = match self.diff_target() {
+            Some(key) => key,
+            None => {
+                self.diff_shown = None;
+                return;
+            }
+        };
+
+        if self.diff_shown.as_ref() != Some(&key) {
+            self.diff_scroll = 0;
+            self.diff_shown = Some(key.clone());
+        }
+
+        if !self.diff_cache.contains_key(&key) && self.diff_pending.is_none() {
+            self.diff_pending = Some(key.clone());
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let result = ctx.backend.file_diff(&key.0, &key.1).map(|text| parse_diff(&text));
+                ctx.event_sender.send_response(ModeResponse::Workspace(Response::Diff(key, result)));
+            });
+        }
+    }
+
+    // Everything that follows the cursor of the commit list: the files, then their diff.
+    fn sync(&mut self, ctx: &ModeContext) {
+        self.sync_files(ctx);
+        self.sync_diff(ctx);
     }
 
     fn on_key_commits(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
@@ -296,22 +372,48 @@ impl Mode {
         // the toggle actions of the select menu (space, a) are not used here
         self.file_select.on_key(self.tree_rows.len(), available_height, key);
 
-        // only a folder under the cursor is of interest: its path and if it is closed
-        let dir = match self.tree_rows.get(self.file_select.cursor) {
-            Some(TreeRow { kind: TreeRowKind::Dir { path, collapsed }, .. }) => Some((path.clone(), *collapsed)),
-            _ => None,
+        // for a folder under the cursor: its path and if it is closed
+        let (dir, is_file) = match self.tree_rows.get(self.file_select.cursor) {
+            Some(TreeRow { kind: TreeRowKind::Dir { path, collapsed }, .. }) => (Some((path.clone(), *collapsed)), false),
+            Some(TreeRow { kind: TreeRowKind::File { .. }, .. }) => (None, true),
+            None => (None, false),
         };
         match (key, dir) {
             // open or close a folder; Right only opens, Left only closes
             (Key::Enter | Key::Char(' '), Some((path, _)))
             | (Key::Right, Some((path, true)))
             | (Key::Left, Some((path, false))) => self.toggle_folder(path),
+            // go and read the diff of the file
+            (Key::Enter | Key::Right, None) if is_file => self.focus = Focus::Diff,
             // nothing left to close: give the keys back to the commit list
             (Key::Left, _) => self.focus = Focus::Commits,
             _ => (),
         }
 
         // Left is "back" for the whole program, but here it belongs to the tree
+        ModeStatus { pending_input: key == Key::Left }
+    }
+
+    fn on_key_diff(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
+        let height = Layout::new(ctx.viewport_size).diff.inner_height();
+        let half_height = height / 2;
+
+        self.diff_scroll = match key {
+            Key::Down | Key::Ctrl('n') | Key::Char('j') => self.diff_scroll + 1,
+            Key::Up | Key::Ctrl('p') | Key::Char('k') => self.diff_scroll.saturating_sub(1),
+            Key::Home => 0,
+            Key::End => usize::MAX,
+            Key::PageDown | Key::Ctrl('d') => self.diff_scroll + half_height,
+            Key::PageUp | Key::Ctrl('u') => self.diff_scroll.saturating_sub(half_height),
+            _ => self.diff_scroll,
+        };
+        // the last page stays full
+        self.diff_scroll = self.diff_scroll.min(self.diff_len().saturating_sub(height));
+
+        // Left is "back" for the whole program, but here it goes back to the tree
+        if key == Key::Left {
+            self.focus = Focus::Files;
+        }
         ModeStatus { pending_input: key == Key::Left }
     }
 
@@ -400,6 +502,29 @@ impl Mode {
         lines
     }
 
+    // Title and rows of the right pane: the diff of the file under the tree cursor, or the commit
+    // details when there is no such file.
+    fn diff_pane(&self, height: usize) -> (String, Vec<Line>) {
+        let key = match self.diff_target() {
+            Some(key) => key,
+            None => return ("Details".to_owned(), self.detail_lines()),
+        };
+
+        let lines = match self.diff_cache.get(&key) {
+            Some(Ok(diff)) => diff
+                .iter()
+                .skip(self.diff_scroll)
+                .take(height)
+                .map(|line| Line::plain(line.kind.color(), line.text.clone()))
+                .collect(),
+            Some(Err(error)) => error_lines(error).collect(),
+            None => vec![Line::plain(Color::DarkYellow, "loading...")],
+        };
+        // the file name first: the title is cut on the right when the path is long
+        let name = key.1.rsplit('/').next().unwrap_or(&key.1);
+        (format!("Diff: {}  {}", name, key.1), lines)
+    }
+
     fn detail_lines(&self) -> Vec<Line> {
         let mut lines = Vec::new();
 
@@ -443,18 +568,18 @@ impl ModeTrait for Mode {
         self.error.clear();
         self.filter.filter(self.entries.iter());
         self.select.saturate_cursor(self.filter.visible_indices().len());
-        self.sync_files(ctx);
+        self.sync(ctx);
 
         request(ctx, self.base(), |_| Ok(()));
     }
 
     fn on_key(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
-        // Tab moves the keys between the file tree and the commit list (unless the filter text is
-        // being typed)
+        // Tab moves the keys on to the next pane (unless the filter text is being typed)
         if key == Key::Tab && !self.filter.has_focus() {
             self.focus = match self.focus {
                 Focus::Commits => Focus::Files,
-                Focus::Files => Focus::Commits,
+                Focus::Files => Focus::Diff,
+                Focus::Diff => Focus::Commits,
             };
             return ModeStatus { pending_input: false };
         }
@@ -462,10 +587,11 @@ impl ModeTrait for Mode {
         let status = match self.focus {
             Focus::Commits => self.on_key_commits(ctx, key),
             Focus::Files => self.on_key_files(ctx, key),
+            Focus::Diff => self.on_key_diff(ctx, key),
         };
 
-        // the cursor may have moved to another commit, or the list was cleared
-        self.sync_files(ctx);
+        // the cursor may have moved to another commit or file, or the list was cleared
+        self.sync(ctx);
 
         status
     }
@@ -500,11 +626,18 @@ impl ModeTrait for Mode {
                 }
                 self.files_cache.insert(hash, result.map(Arc::new));
             }
+            Response::Diff(key, result) => {
+                self.diff_pending = None;
+                if self.diff_cache.len() >= DIFF_CACHE_MAX_LEN {
+                    self.diff_cache.clear();
+                }
+                self.diff_cache.insert(key, result.map(Arc::new));
+            }
         }
 
-        // show the files of the commit under the cursor, ask for them if still unknown (the
-        // cursor may have moved on while git was working)
-        self.sync_files(ctx);
+        // show the files of the commit under the cursor and the diff of the file, ask for them
+        // if still unknown (the cursor may have moved on while git was working)
+        self.sync(ctx);
     }
 
     fn is_waiting_response(&self) -> bool {
@@ -532,8 +665,13 @@ impl ModeTrait for Mode {
                 (name, left_help, right_help)
             }
             Focus::Files => {
-                let left_help = "[enter]open/close folder [right]open [left]close/back to commits";
-                let right_help = "[tab]commits [arrows]move";
+                let left_help = "[enter]open folder/read diff [right]open [left]close/back to commits";
+                let right_help = "[tab]diff [arrows]move";
+                (name, left_help, right_help)
+            }
+            Focus::Diff => {
+                let left_help = "[up/down]scroll [pgup/pgdn]page [home/end]top/bottom [left]back to files";
+                let right_help = "[tab]commits";
                 (name, left_help, right_help)
             }
         }
@@ -549,7 +687,8 @@ impl ModeTrait for Mode {
         let title = format!("Commits [{}]", if self.show_all { "all" } else { "mine" });
         drawer.pane(layout.commits, &title, self.focus == Focus::Commits, &self.commit_lines(layout.commits.inner_height()));
 
-        drawer.pane(layout.diff, "Details", false, &self.detail_lines());
+        let (title, lines) = self.diff_pane(layout.diff.inner_height());
+        drawer.pane(layout.diff, &title, self.focus == Focus::Diff, &lines);
     }
 }
 

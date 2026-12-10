@@ -182,6 +182,8 @@ pub trait Backend: 'static + Send + Sync {
     fn revision_details(&self, revision: &str) -> BackendResult<RevisionInfo>;
     /// Files changed by one commit (against its first parent for a merge commit).
     fn changed_files(&self, revision: &str) -> BackendResult<Vec<RevisionEntry>>;
+    /// Patch of one file of a commit (against its first parent for a merge commit).
+    fn file_diff(&self, revision: &str, path: &str) -> BackendResult<String>;
 
     fn branches(&self) -> BackendResult<Vec<BranchEntry>>;
     fn new_branch(&self, name: &str) -> BackendResult<()>;

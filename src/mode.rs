@@ -5,6 +5,7 @@ use crate::{application::EventSender, backend::Backend, platform::Key, tool::*, 
 
 pub mod branches;
 pub mod diff;
+pub mod file_diff;
 pub mod file_tree;
 pub mod log;
 pub mod message_input;
@@ -344,6 +345,15 @@ impl SelectMenu {
         self.cursor = entries_len.saturating_sub(1).min(self.cursor);
     }
 
+    /// Scroll the minimum needed to bring the cursor into a window of `available_height` rows.
+    pub fn show_cursor(&mut self, available_height: usize) {
+        if self.cursor < self.scroll {
+            self.scroll = self.cursor;
+        } else if self.cursor >= self.scroll + available_height {
+            self.scroll = self.cursor + 1 - available_height;
+        }
+    }
+
     pub fn on_remove_entry(&mut self, index: usize) {
         if index <= self.cursor {
             self.cursor = self.cursor.saturating_sub(1);
@@ -365,11 +375,7 @@ impl SelectMenu {
 
         self.saturate_cursor(entries_len);
 
-        if self.cursor < self.scroll {
-            self.scroll = self.cursor;
-        } else if self.cursor >= self.scroll + available_height {
-            self.scroll = self.cursor + 1 - available_height;
-        }
+        self.show_cursor(available_height);
 
         match key {
             Key::Char(' ') if self.cursor < entries_len => SelectMenuAction::Toggle(self.cursor),

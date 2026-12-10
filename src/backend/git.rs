@@ -327,6 +327,17 @@ impl Backend for Git {
         Ok(parse_name_status(&output))
     }
 
+    fn file_diff(&self, revision: &str, path: &str) -> BackendResult<String> {
+        // Same options as `changed_files`, so the patch is against the same parent as the file
+        // list. --no-color and --no-ext-diff keep a user config from adding escapes or running
+        // another tool.
+        Process::spawn(
+            "git",
+            &["show", "--first-parent", "--format=", "--no-renames", "--no-color", "--no-ext-diff", revision, "--", path],
+        )?
+        .wait()
+    }
+
     fn branches(&self) -> BackendResult<Vec<BranchEntry>> {
         let entries = Process::spawn(
             "git",
