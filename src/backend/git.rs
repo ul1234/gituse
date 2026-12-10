@@ -335,6 +335,8 @@ impl Backend for Git {
                 Ok(parse_name_status(&output))
             }
             DiffSource::Range { from, to, hide } => {
+                // the commit `from` is part of the changes: start from what was before it
+                let from = &before(from);
                 // The tree difference holds everything that came in between, also what other
                 // people did on the base branch and a merge brought in. Keep the files that
                 // the commits of the list touched. The two git processes run at the same time.
@@ -352,14 +354,15 @@ impl Backend for Git {
             DiffSource::Worktree { from, hide } => {
                 // "git diff" does not know the new files that are not added yet: ask for them
                 // too. All git processes run at the same time.
-                let base = from.as_deref().unwrap_or("HEAD");
+                let base = base_of_worktree(from.as_deref());
+                let base = base.as_str();
                 let tracked = Process::spawn("git", &["diff", "--name-status", "--no-renames", "-z", base, "--"])?;
                 let untracked = Process::spawn("git", &["ls-files", "--others", "--exclude-standard", "-z"])?;
                 // as for a range: what is committed counts only when an own commit touched it,
                 // what is not committed is always own
                 let own = match (from, hide) {
-                    (Some(from), Some(hide)) => Some((
-                        own_commits_files(from, "HEAD", hide)?,
+                    (Some(_), Some(hide)) => Some((
+                        own_commits_files(base, "HEAD", hide)?,
                         Process::spawn("git", &["diff", "--name-only", "-z", "HEAD", "--"])?,
                     )),
                     _ => None,
@@ -403,13 +406,15 @@ impl Backend for Git {
                 Ok(complete_hunk_names(patch, &format!("{}^:{}", revision, path)))
             }
             DiffSource::Range { from, to, .. } => {
+                let from = &before(from);
                 let patch =
                     Process::spawn("git", &["diff", "--no-renames", "--no-color", "--no-ext-diff", from, to, "--", path])?
                         .wait()?;
                 Ok(complete_hunk_names(patch, &format!("{}:{}", from, path)))
             }
             DiffSource::Worktree { from, .. } => {
-                let base = from.as_deref().unwrap_or("HEAD");
+                let base = base_of_worktree(from.as_deref());
+                let base = base.as_str();
                 let patch =
                     Process::spawn("git", &["diff", "--no-renames", "--no-color", "--no-ext-diff", base, "--", path])?
                         .wait()?;
@@ -485,6 +490,25 @@ impl Backend for Git {
         //Process::spawn("git", &["push", "--delete", remote.trim(), name])?.wait()?;
         Ok(())
     }
+}
+
+// The object git has for a tree with no files: what there is before the first commit.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+// The state just before the commit `revision`: its first parent, nothing for the first commit.
+// A comparison that starts at a commit takes its changes in, so it starts here.
+fn before(revision: &str) -> String {
+    let parent = format!("{}^", revision);
+    match Process::spawn("git", &["rev-parse", "--verify", "--quiet", &parent]).and_then(Process::wait) {
+        Ok(hash) => hash.trim().to_owned(),
+        Err(_) => EMPTY_TREE.to_owned(),
+    }
+}
+
+// What the working tree is compared with: the changes of the commit `from` are part of it, so
+// the state before it, or HEAD (the uncommitted changes alone) when there is no `from`.
+fn base_of_worktree(from: Option<&str>) -> String {
+    from.map(before).unwrap_or_else(|| "HEAD".to_owned())
 }
 
 // Longest function name git puts after the "@@" of a hunk, in bytes: it cuts the name there.

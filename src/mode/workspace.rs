@@ -202,9 +202,9 @@ impl Mode {
     // Words for the title of the file pane: what the files are the changes of.
     fn source_label(&self) -> String {
         match self.selected_source() {
-            Some(DiffSource::Range { from, to, .. }) => format!(" {}..{}", from, to),
+            Some(DiffSource::Range { from, to, .. }) => format!(" {}^..{}", from, to),
             Some(DiffSource::Worktree { from: None, .. }) => " uncommitted".to_owned(),
-            Some(DiffSource::Worktree { from: Some(from), .. }) => format!(" {}..uncommitted", from),
+            Some(DiffSource::Worktree { from: Some(from), .. }) => format!(" {}^..uncommitted", from),
             _ => String::new(),
         }
     }
