@@ -1,4 +1,4 @@
-use crate::ui::{char_width, Color};
+use crate::ui::{char_width, Color, Line, Span};
 
 // Longest diff that is kept. A generated or minified file can have a diff of millions of lines,
 // the pane needs only the top of it and the rest would just eat memory.
@@ -35,9 +35,169 @@ pub struct DiffLine {
     pub text: String,
 }
 
+/// One side of a row of the side by side view.
+#[derive(Clone, Debug)]
+pub struct SplitCell {
+    // line number in the old (left) or new (right) file
+    pub no: u32,
+    pub kind: DiffKind,
+    // the code, without the +/- of the unified view
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum SplitRow {
+    // a row over the full width: hunk header or note
+    Full(DiffKind, String),
+    // old side and new side, None where the other side has a line the first one has not
+    Pair(Option<SplitCell>, Option<SplitCell>),
+}
+
+/// The diff of one file, in the two shapes the pane can show.
+#[derive(Clone, Debug, Default)]
+pub struct Patch {
+    pub unified: Vec<DiffLine>,
+    pub split: Vec<SplitRow>,
+    // digits of the biggest line number of the split view
+    number_width: usize,
+}
+impl Patch {
+    fn new(unified: Vec<DiffLine>) -> Self {
+        let split = build_split(&unified);
+        let max_no = split
+            .iter()
+            .filter_map(|row| match row {
+                SplitRow::Pair(old, new) => Some(old.iter().chain(new.iter()).map(|cell| cell.no).max()),
+                SplitRow::Full(..) => None,
+            })
+            .flatten()
+            .max()
+            .unwrap_or(0);
+        Self { unified, split, number_width: max_no.to_string().len() }
+    }
+
+    /// Rows of the side by side view for a pane `width` cells wide: old file on the left, new file
+    /// on the right, a line number in front of each side.
+    pub fn split_lines(&self, scroll: usize, height: usize, width: usize) -> Vec<Line> {
+        // one cell goes to the separator, the right side gets the odd one
+        let left_w = width.saturating_sub(1) / 2;
+        let right_w = width.saturating_sub(1) - left_w;
+
+        let mut lines = Vec::new();
+        for row in self.split.iter().skip(scroll).take(height) {
+            let line = match row {
+                SplitRow::Full(kind, text) => Line::plain(kind.color(), text.clone()),
+                SplitRow::Pair(old, new) => {
+                    let mut spans = self.cell_spans(old, left_w);
+                    spans.push(Span::new(Color::DarkGray, "\u{2502}"));
+                    spans.extend(self.cell_spans(new, right_w));
+                    Line::new(Color::Black, spans)
+                }
+            };
+            lines.push(line);
+        }
+        lines
+    }
+
+    // Number and code of one side, together exactly `width` cells.
+    fn cell_spans(&self, cell: &Option<SplitCell>, width: usize) -> Vec<Span> {
+        // the number and the space after it
+        let gutter = self.number_width + 1;
+        match cell {
+            Some(cell) => vec![
+                Span::new(Color::DarkGray, fit(&format!("{:>w$} ", cell.no, w = self.number_width), width.min(gutter))),
+                Span::new(cell.kind.color(), fit(&cell.text, width.saturating_sub(gutter))),
+            ],
+            None => vec![Span::new(Color::White, fit("", width))],
+        }
+    }
+}
+
+// Clip `text` to `width` cells, or pad it with spaces up to that. A control char counts as one
+// cell, as the drawer shows it as a space.
+fn fit(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let (c, w) = if c.is_control() { (' ', 1) } else { (c, char_width(c)) };
+        if used + w > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.extend(std::iter::repeat(' ').take(width - used));
+    out
+}
+
+// Pair the removed and the added lines of the unified rows. A run of removed lines followed by a
+// run of added ones is a change: the first of one sits against the first of the other.
+fn build_split(lines: &[DiffLine]) -> Vec<SplitRow> {
+    fn cell(no: u32, line: &DiffLine) -> SplitCell {
+        // the first char is the +, - or space of the unified view
+        SplitCell { no, kind: line.kind, text: line.text.get(1..).unwrap_or("").to_owned() }
+    }
+
+    fn flush(rows: &mut Vec<SplitRow>, removed: &mut Vec<SplitCell>, added: &mut Vec<SplitCell>) {
+        let mut removed = removed.drain(..);
+        let mut added = added.drain(..);
+        loop {
+            match (removed.next(), added.next()) {
+                (None, None) => break,
+                (old, new) => rows.push(SplitRow::Pair(old, new)),
+            }
+        }
+    }
+
+    let mut rows = Vec::new();
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    let (mut old_no, mut new_no) = (1, 1);
+    for line in lines {
+        match line.kind {
+            DiffKind::Removed => {
+                removed.push(cell(old_no, line));
+                old_no += 1;
+            }
+            DiffKind::Added => {
+                added.push(cell(new_no, line));
+                new_no += 1;
+            }
+            kind => {
+                flush(&mut rows, &mut removed, &mut added);
+                match kind {
+                    DiffKind::Context => {
+                        rows.push(SplitRow::Pair(Some(cell(old_no, line)), Some(cell(new_no, line))));
+                        old_no += 1;
+                        new_no += 1;
+                    }
+                    DiffKind::Hunk => {
+                        (old_no, new_no) = hunk_start(&line.text);
+                        rows.push(SplitRow::Full(kind, line.text.clone()));
+                    }
+                    _ => rows.push(SplitRow::Full(kind, line.text.clone())),
+                }
+            }
+        }
+    }
+    flush(&mut rows, &mut removed, &mut added);
+    rows
+}
+
+// First line numbers of a hunk header "@@ -12,5 +14,6 @@": (old, new).
+fn hunk_start(header: &str) -> (u32, u32) {
+    let mut fields = header.split_whitespace().skip(1);
+    let mut number = || {
+        let field = fields.next().unwrap_or("");
+        field.trim_start_matches(|c| c == '-' || c == '+').split(',').next().and_then(|n| n.parse().ok()).unwrap_or(1)
+    };
+    let old = number();
+    let new = number();
+    (old, new)
+}
+
 /// Turn the output of "git show -- <file>" into rows. The file header (diff --git, index, ---, +++)
 /// is dropped: the pane title names the file.
-pub fn parse_diff(text: &str) -> Vec<DiffLine> {
+pub fn parse_diff(text: &str) -> Patch {
     // Without a hunk there is no code to show (binary file, mode change only). The whole text is
     // kept then, as it says what happened.
     let has_hunk = text.lines().any(|line| line.starts_with("@@"));
@@ -71,7 +231,7 @@ pub fn parse_diff(text: &str) -> Vec<DiffLine> {
             break;
         }
     }
-    lines
+    Patch::new(lines)
 }
 
 // Replace the tabs of a diff row by spaces up to the next tab stop. The first char of the row
@@ -104,7 +264,7 @@ mod tests {
     #[test]
     fn header_is_dropped_and_lines_are_classified() {
         let text = "diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@ fn x()\n ctx\n-old\n+new\n\\ No newline at end of file\n";
-        let lines = parse_diff(text);
+        let lines = parse_diff(text).unified;
         let kinds: Vec<_> = lines.iter().map(|l| l.kind).collect();
         assert_eq!(kinds, [DiffKind::Hunk, DiffKind::Context, DiffKind::Removed, DiffKind::Added, DiffKind::Note]);
         assert_eq!(lines[3].text, "+new");
@@ -112,7 +272,7 @@ mod tests {
 
     #[test]
     fn no_hunk_keeps_the_text() {
-        let lines = parse_diff("diff --git a/f b/f\nBinary files a/f and b/f differ\n");
+        let lines = parse_diff("diff --git a/f b/f\nBinary files a/f and b/f differ\n").unified;
         assert_eq!(lines.len(), 2);
         assert!(lines.iter().all(|l| l.kind == DiffKind::Note));
     }
@@ -125,8 +285,36 @@ mod tests {
     }
 
     #[test]
+    fn changes_are_paired_and_numbered() {
+        let text = "@@ -5,4 +5,4 @@\n a\n-b\n-c\n+B\n d\n";
+        let patch = parse_diff(text);
+        let pair = |i: usize| match &patch.split[i] {
+            SplitRow::Pair(old, new) => {
+                (old.as_ref().map(|c| (c.no, c.text.clone())), new.as_ref().map(|c| (c.no, c.text.clone())))
+            }
+            SplitRow::Full(..) => panic!("full row"),
+        };
+        assert_eq!(patch.split.len(), 5);
+        assert_eq!(pair(2), (Some((6, "b".to_owned())), Some((6, "B".to_owned()))));
+        // "c" has nothing against it
+        assert_eq!(pair(3), (Some((7, "c".to_owned())), None));
+        assert_eq!(pair(4), (Some((8, "d".to_owned())), Some((7, "d".to_owned()))));
+    }
+
+    #[test]
+    fn split_rows_have_the_width_of_the_pane() {
+        let patch = parse_diff("@@ -1 +1 @@\n-old \u{4e2d}\n+new\n");
+        for width in [21, 40, 41] {
+            let lines = patch.split_lines(0, 10, width);
+            let pair = &lines[1];
+            let cells: usize = pair.spans.iter().map(|s| s.text.chars().map(char_width).sum::<usize>()).sum();
+            assert_eq!(cells, width);
+        }
+    }
+
+    #[test]
     fn crlf_is_removed() {
-        let lines = parse_diff("@@ -1 +1 @@\r\n+a\r\n");
+        let lines = parse_diff("@@ -1 +1 @@\r\n+a\r\n").unified;
         assert_eq!(lines[1].text, "+a");
     }
 }

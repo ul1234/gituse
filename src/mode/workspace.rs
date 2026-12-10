@@ -8,7 +8,7 @@ use std::{
 use crate::{
     backend::{Backend, BackendResult, FileStatus, LogEntry, RevisionEntry, BASE_BRANCH},
     mode::{
-        file_diff::{parse_diff, DiffLine},
+        file_diff::{parse_diff, Patch},
         file_tree::{build_rows, TreeRow, TreeRowKind},
         *,
     },
@@ -33,14 +33,14 @@ const DIFF_CACHE_MAX_LEN: usize = 30;
 
 // A diff is identified by the commit hash and the path of the file.
 type DiffKey = (String, String);
-type FileDiff = BackendResult<Arc<Vec<DiffLine>>>;
+type FileDiff = BackendResult<Arc<Patch>>;
 
 pub enum Response {
     Refresh(BackendResult<(usize, Vec<LogEntry>)>),
     // the changed files of one commit (identified by its hash)
     Files(String, BackendResult<Vec<RevisionEntry>>),
     // the diff of one file of one commit
-    Diff(DiffKey, BackendResult<Vec<DiffLine>>),
+    Diff(DiffKey, BackendResult<Patch>),
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +115,8 @@ pub struct Mode {
     diff_shown: Option<DiffKey>,
     // first row of the diff that is drawn
     diff_scroll: usize,
+    // true: old and new file side by side, false: one column like "git diff"
+    side_by_side: bool,
 }
 impl Mode {
     // The base branch to hide, None when the whole history is shown.
@@ -234,7 +236,8 @@ impl Mode {
     // Rows of the diff that is shown, 0 when there is none.
     fn diff_len(&self) -> usize {
         match self.diff_target().and_then(|key| self.diff_cache.get(&key)) {
-            Some(Ok(lines)) => lines.len(),
+            Some(Ok(patch)) if self.side_by_side => patch.split.len(),
+            Some(Ok(patch)) => patch.unified.len(),
             _ => 0,
         }
     }
@@ -504,14 +507,16 @@ impl Mode {
 
     // Title and rows of the right pane: the diff of the file under the tree cursor, or the commit
     // details when there is no such file.
-    fn diff_pane(&self, height: usize) -> (String, Vec<Line>) {
+    fn diff_pane(&self, width: usize, height: usize) -> (String, Vec<Line>) {
         let key = match self.diff_target() {
             Some(key) => key,
             None => return ("Details".to_owned(), self.detail_lines()),
         };
 
         let lines = match self.diff_cache.get(&key) {
-            Some(Ok(diff)) => diff
+            Some(Ok(patch)) if self.side_by_side => patch.split_lines(self.diff_scroll, height, width),
+            Some(Ok(patch)) => patch
+                .unified
                 .iter()
                 .skip(self.diff_scroll)
                 .take(height)
@@ -522,7 +527,8 @@ impl Mode {
         };
         // the file name first: the title is cut on the right when the path is long
         let name = key.1.rsplit('/').next().unwrap_or(&key.1);
-        (format!("Diff: {}  {}", name, key.1), lines)
+        let view = if self.side_by_side { "split" } else { "unified" };
+        (format!("Diff ({}): {}  {}", view, name, key.1), lines)
     }
 
     fn detail_lines(&self) -> Vec<Line> {
@@ -582,6 +588,13 @@ impl ModeTrait for Mode {
                 (Focus::Diff, true) | (Focus::Files, false) => Focus::Commits,
                 (Focus::Commits, true) | (Focus::Diff, false) => Focus::Files,
             };
+            return ModeStatus { pending_input: false };
+        }
+
+        // v switches the diff between unified and side by side, from any pane
+        if key == Key::Char('v') && !self.filter.has_focus() {
+            self.side_by_side = !self.side_by_side;
+            self.diff_scroll = 0;
             return ModeStatus { pending_input: false };
         }
 
@@ -666,12 +679,12 @@ impl ModeTrait for Mode {
                 (name, left_help, right_help)
             }
             Focus::Files => {
-                let left_help = "[enter]open folder/read diff [right]open [left]close/back to commits";
+                let left_help = "[enter]open folder/read diff [right]open [left]close/back to commits [v]split/unified";
                 let right_help = "[tab/shift+tab]switch pane [arrows]move";
                 (name, left_help, right_help)
             }
             Focus::Diff => {
-                let left_help = "[up/down]scroll [pgup/pgdn]page [home/end]top/bottom [left]back to files";
+                let left_help = "[up/down]scroll [pgup/pgdn]page [home/end]top/bottom [v]split/unified [left]back to files";
                 let right_help = "[tab/shift+tab]switch pane";
                 (name, left_help, right_help)
             }
@@ -688,7 +701,7 @@ impl ModeTrait for Mode {
         let title = format!("Commits [{}]", if self.show_all { "all" } else { "mine" });
         drawer.pane(layout.commits, &title, self.focus == Focus::Commits, &self.commit_lines(layout.commits.inner_height()));
 
-        let (title, lines) = self.diff_pane(layout.diff.inner_height());
+        let (title, lines) = self.diff_pane(layout.diff.inner_width(), layout.diff.inner_height());
         drawer.pane(layout.diff, &title, self.focus == Focus::Diff, &lines);
     }
 }
