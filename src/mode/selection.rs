@@ -1,4 +1,4 @@
-use crate::ui::{char_width, Color, Line, Span};
+use crate::ui::{shown_char, Color, Line, Span};
 
 // Background of the selected cells.
 const SELECTED_BG: Color = Color::DarkBlue;
@@ -10,15 +10,6 @@ const SELECTED_BG: Color = Color::DarkBlue;
 pub struct Selection {
     pub anchor: (usize, usize),
     pub end: (usize, usize),
-}
-
-// Cells a char takes. A control char is drawn as a space.
-fn cells(c: char) -> usize {
-    if c.is_control() {
-        1
-    } else {
-        char_width(c)
-    }
 }
 
 impl Selection {
@@ -80,10 +71,11 @@ fn line_text(line: &Line, from: usize, to: usize) -> String {
     let mut pos = 0;
     for span in &line.spans {
         for c in span.text.chars() {
+            let (shown, width) = shown_char(c);
             if pos >= from && pos < to {
-                text.push(if c.is_control() { ' ' } else { c });
+                text.push(shown);
             }
-            pos += cells(c);
+            pos += width;
         }
     }
     text
@@ -104,7 +96,7 @@ fn highlight(line: &mut Line, from: usize, to: usize) {
                 &mut after
             };
             part.push(c);
-            pos += cells(c);
+            pos += shown_char(c).1;
         }
 
         if !before.is_empty() {

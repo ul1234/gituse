@@ -1,4 +1,4 @@
-use crate::ui::{char_width, Color, Line, Span};
+use crate::ui::{char_width, shown_char, text_width, Color, Line, Span};
 
 // Longest diff that is kept. A generated or minified file can have a diff of millions of lines,
 // the pane needs only the top of it and the rest would just eat memory.
@@ -80,15 +80,11 @@ impl Patch {
         let max_code_width = unified
             .iter()
             .filter(|line| matches!(line.kind, DiffKind::Added | DiffKind::Removed | DiffKind::Context))
-            .map(|line| line.text.chars().skip(1).map(char_width).sum())
+            .map(|line| text_width(line.text.get(1..).unwrap_or("")))
             .max()
             .unwrap_or(0);
-        let max_hunk_width = unified
-            .iter()
-            .filter(|line| line.kind == DiffKind::Hunk)
-            .map(|line| line.text.chars().map(char_width).sum())
-            .max()
-            .unwrap_or(0);
+        let max_hunk_width =
+            unified.iter().filter(|line| line.kind == DiffKind::Hunk).map(|line| text_width(&line.text)).max().unwrap_or(0);
         Self { unified, split, number_width: max_no.to_string().len(), max_code_width, max_hunk_width }
     }
 
@@ -173,7 +169,7 @@ fn skip_cells(text: &str, cells: usize) -> String {
     let mut chars = text.chars();
     while skipped < cells {
         match chars.next() {
-            Some(c) => skipped += if c.is_control() { 1 } else { char_width(c) },
+            Some(c) => skipped += shown_char(c).1,
             None => break,
         }
     }
@@ -188,7 +184,7 @@ fn fit(text: &str, width: usize) -> String {
     let mut out = String::new();
     let mut used = 0;
     for c in text.chars() {
-        let (c, w) = if c.is_control() { (' ', 1) } else { (c, char_width(c)) };
+        let (c, w) = shown_char(c);
         if used + w > width {
             break;
         }

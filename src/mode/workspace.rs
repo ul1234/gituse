@@ -481,19 +481,16 @@ impl Mode {
 
     fn on_key_diff(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
         let height = Layout::new(ctx.viewport_size).diff.inner_height();
-        let half_height = height / 2;
 
-        self.diff_scroll = match key {
-            Key::Down | Key::Ctrl('n') | Key::Char('j') => self.diff_scroll + 1,
-            Key::Up | Key::Ctrl('p') | Key::Char('k') => self.diff_scroll.saturating_sub(1),
-            Key::Home => 0,
-            Key::End => usize::MAX,
-            Key::PageDown | Key::Ctrl('d') => self.diff_scroll + half_height,
-            Key::PageUp | Key::Ctrl('u') => self.diff_scroll.saturating_sub(half_height),
-            _ => self.diff_scroll,
+        // the other keys that scroll, as in the lists
+        let scroll_key = match key {
+            Key::Ctrl('n') | Key::Char('j') => Key::Down,
+            Key::Ctrl('p') | Key::Char('k') => Key::Up,
+            Key::Ctrl('d') => Key::PageDown,
+            Key::Ctrl('u') => Key::PageUp,
+            key => key,
         };
-        // the last page stays full
-        self.diff_scroll = self.diff_scroll.min(self.diff_len().saturating_sub(height));
+        self.diff_scroll = scrolled(self.diff_scroll, self.diff_len(), height, scroll_key);
 
         // Right and Left move the code sideways, for lines that are longer than the pane. Left
         // with nothing scrolled goes back to the tree.

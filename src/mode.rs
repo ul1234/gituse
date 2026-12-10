@@ -139,9 +139,12 @@ impl ModeBuf {
             if LOG_TO_FILE_ENABLE {
                 log(format!("before enter mode to {:?}:\n {:?}\n", mode_kind, self.mode));
             }
-            self.history.push_back(self.mode.clone());
+            // the old mode goes to the history as it is, a copy would clone all its lists
+            let old = std::mem::replace(&mut self.mode, Mode::default_from_mode_kind(mode_kind));
+            self.history.push_back(old);
+        } else {
+            self.mode = Mode::default_from_mode_kind(mode_kind);
         }
-        self.mode = Mode::default_from_mode_kind(mode_kind);
         self.mode().on_enter(ctx, info);
     }
 
@@ -263,20 +266,26 @@ impl Output {
     }
 
     pub fn on_key(&mut self, available_height: usize, key: Key) {
-        let half_height = available_height / 2;
-
-        self.scroll = match key {
-            Key::Down => self.scroll + 1,
-            Key::Up => self.scroll.saturating_sub(1),
-            Key::Home => 0,
-            Key::End => usize::MAX,
-            Key::PageDown => self.scroll + half_height,
-            Key::PageUp => self.scroll.saturating_sub(half_height),
-            _ => self.scroll,
-        };
-
-        self.scroll = self.line_count.saturating_sub(available_height).min(self.scroll);
+        self.scroll = scrolled(self.scroll, self.line_count, available_height, key);
     }
+}
+
+/// First visible row after a scroll key, for `line_count` rows in a window of `available_height`
+/// rows. The last page stays full.
+pub fn scrolled(scroll: usize, line_count: usize, available_height: usize, key: Key) -> usize {
+    let half_height = available_height / 2;
+
+    let scroll = match key {
+        Key::Down => scroll + 1,
+        Key::Up => scroll.saturating_sub(1),
+        Key::Home => 0,
+        Key::End => usize::MAX,
+        Key::PageDown => scroll + half_height,
+        Key::PageUp => scroll.saturating_sub(half_height),
+        _ => scroll,
+    };
+
+    line_count.saturating_sub(available_height).min(scroll)
 }
 
 #[derive(Default, Clone, Debug)]

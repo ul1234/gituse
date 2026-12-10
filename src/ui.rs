@@ -190,6 +190,22 @@ pub fn char_width(c: char) -> usize {
     }
 }
 
+/// The char as the drawer shows it, and the cells it takes. A tab or other control char would
+/// break the cell count, so it is shown as a space. Whatever counts cells, scrolls or copies text
+/// of a pane has to use this, to agree with what is on the screen.
+pub fn shown_char(c: char) -> (char, usize) {
+    if c.is_control() {
+        (' ', 1)
+    } else {
+        (c, char_width(c))
+    }
+}
+
+/// Number of terminal cells a text takes, as the drawer shows it.
+pub fn text_width(text: &str) -> usize {
+    text.chars().map(|c| shown_char(c).1).sum()
+}
+
 pub trait SelectEntryDraw {
     fn draw(&self, drawer: &mut Drawer, hovered: bool, full: bool) -> usize;
 }
@@ -321,8 +337,7 @@ impl Drawer {
         let mut used = 0;
         let mut utf8_buf = [0; 4];
         for c in text.chars() {
-            // A tab or other control char would break the cell count, show a space instead.
-            let (c, width) = if c.is_control() { (' ', 1) } else { (c, char_width(c)) };
+            let (c, width) = shown_char(c);
             if used + width > max_width {
                 break;
             }
