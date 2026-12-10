@@ -838,11 +838,12 @@ impl ModeTrait for Mode {
     }
 
     fn on_key(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
-        // a key ends the selection
+        // a key ends the selection, and any input takes the notice away (a copy sets it again
+        // when the button goes up)
         if !matches!(key, Key::Mouse(_)) {
             self.selecting = None;
-            self.notice.clear();
         }
+        self.notice.clear();
 
         // Tab moves the keys on to the next pane clockwise (files, diff, commits), Shift+Tab
         // counterclockwise, unless the filter text is being typed
