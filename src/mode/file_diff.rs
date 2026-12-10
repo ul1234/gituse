@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use crate::ui::{char_width, shown_char, text_width, Color, Line, Span};
 
 // Longest diff that is kept. A generated or minified file can have a diff of millions of lines,
@@ -53,13 +55,21 @@ pub enum SplitRow {
     Pair(Option<SplitCell>, Option<SplitCell>),
 }
 
+/// The rows of the side by side view of a diff.
+#[derive(Clone, Debug, Default)]
+pub struct SplitView {
+    pub rows: Vec<SplitRow>,
+    // digits of the biggest line number
+    number_width: usize,
+}
+
 /// The diff of one file, in the two shapes the pane can show.
 #[derive(Clone, Debug, Default)]
 pub struct Patch {
     pub unified: Vec<DiffLine>,
-    pub split: Vec<SplitRow>,
-    // digits of the biggest line number of the split view
-    number_width: usize,
+    // made when the side by side view is first asked for: most of the time only the unified one
+    // is looked at, and a second copy of the text of a big diff is not free
+    split: OnceLock<SplitView>,
     // cells of the longest line of code, to know how far the view can be scrolled to the right
     max_code_width: usize,
     // same for the longest hunk header ("@@ -1,2 +1,3 @@ function name"), which scrolls too
@@ -67,16 +77,6 @@ pub struct Patch {
 }
 impl Patch {
     fn new(unified: Vec<DiffLine>) -> Self {
-        let split = build_split(&unified);
-        let max_no = split
-            .iter()
-            .filter_map(|row| match row {
-                SplitRow::Pair(old, new) => Some(old.iter().chain(new.iter()).map(|cell| cell.no).max()),
-                SplitRow::Full(..) => None,
-            })
-            .flatten()
-            .max()
-            .unwrap_or(0);
         let max_code_width = unified
             .iter()
             .filter(|line| matches!(line.kind, DiffKind::Added | DiffKind::Removed | DiffKind::Context))
@@ -85,14 +85,34 @@ impl Patch {
             .unwrap_or(0);
         let max_hunk_width =
             unified.iter().filter(|line| line.kind == DiffKind::Hunk).map(|line| text_width(&line.text)).max().unwrap_or(0);
-        Self { unified, split, number_width: max_no.to_string().len(), max_code_width, max_hunk_width }
+        Self { unified, split: OnceLock::new(), max_code_width, max_hunk_width }
+    }
+
+    /// The side by side view, made on the first call.
+    pub fn split_view(&self) -> &SplitView {
+        self.split.get_or_init(|| {
+            let rows = build_split(&self.unified);
+            let max_no = rows
+                .iter()
+                .filter_map(|row| match row {
+                    SplitRow::Pair(old, new) => Some(old.iter().chain(new.iter()).map(|cell| cell.no).max()),
+                    SplitRow::Full(..) => None,
+                })
+                .flatten()
+                .max()
+                .unwrap_or(0);
+            SplitView { rows, number_width: max_no.to_string().len() }
+        })
     }
 
     /// How many cells the code can be scrolled to the right in a pane `width` cells wide: up to
     /// the point where the longest line ends at the right edge.
     pub fn max_hscroll(&self, split: bool, width: usize) -> usize {
-        let visible =
-            if split { side_widths(width).0.saturating_sub(self.number_width + 1) } else { width.saturating_sub(1) };
+        let visible = if split {
+            side_widths(width).0.saturating_sub(self.split_view().number_width + 1)
+        } else {
+            width.saturating_sub(1)
+        };
         let code = self.max_code_width.saturating_sub(visible);
         // a hunk header takes the whole width
         let hunk = self.max_hunk_width.saturating_sub(width);
@@ -123,16 +143,17 @@ impl Patch {
     /// `hscroll` cells to the left.
     pub fn split_lines(&self, scroll: usize, height: usize, width: usize, hscroll: usize) -> Vec<Line> {
         let (left_w, right_w) = side_widths(width);
+        let view = self.split_view();
 
         let mut lines = Vec::new();
-        for row in self.split.iter().skip(scroll).take(height) {
+        for row in view.rows.iter().skip(scroll).take(height) {
             let line = match row {
                 SplitRow::Full(DiffKind::Hunk, text) => Line::plain(DiffKind::Hunk.color(), skip_cells(text, hscroll)),
                 SplitRow::Full(kind, text) => Line::plain(kind.color(), text.clone()),
                 SplitRow::Pair(old, new) => {
-                    let mut spans = self.cell_spans(old, left_w, hscroll);
+                    let mut spans = view.cell_spans(old, left_w, hscroll);
                     spans.push(Span::new(Color::DarkGray, "\u{2502}"));
-                    spans.extend(self.cell_spans(new, right_w, hscroll));
+                    spans.extend(view.cell_spans(new, right_w, hscroll));
                     Line::new(Color::Black, spans)
                 }
             };
@@ -140,7 +161,8 @@ impl Patch {
         }
         lines
     }
-
+}
+impl SplitView {
     // Number and code of one side, together exactly `width` cells.
     fn cell_spans(&self, cell: &Option<SplitCell>, width: usize, hscroll: usize) -> Vec<Span> {
         // the number and the space after it
@@ -353,13 +375,13 @@ mod tests {
     fn changes_are_paired_and_numbered() {
         let text = "@@ -5,4 +5,4 @@\n a\n-b\n-c\n+B\n d\n";
         let patch = parse_diff(text);
-        let pair = |i: usize| match &patch.split[i] {
+        let pair = |i: usize| match &patch.split_view().rows[i] {
             SplitRow::Pair(old, new) => {
                 (old.as_ref().map(|c| (c.no, c.text.clone())), new.as_ref().map(|c| (c.no, c.text.clone())))
             }
             SplitRow::Full(..) => panic!("full row"),
         };
-        assert_eq!(patch.split.len(), 5);
+        assert_eq!(patch.split_view().rows.len(), 5);
         assert_eq!(pair(2), (Some((6, "b".to_owned())), Some((6, "B".to_owned()))));
         // "c" has nothing against it
         assert_eq!(pair(3), (Some((7, "c".to_owned())), None));

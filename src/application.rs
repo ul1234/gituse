@@ -142,6 +142,31 @@ fn terminal_event_loop(mut event_reader: PlatformEventReader, sender: mpsc::Send
     }
 }
 
+// Do what one event asks. Returns None when the program has to end, else if the body of the
+// screen has to be drawn again (a timeout only moves the spinner of the header).
+fn handle_event(
+    application: &mut Application,
+    ctx: &mut ModeContext,
+    event: Result<Event, mpsc::RecvTimeoutError>,
+) -> Option<bool> {
+    match event {
+        Ok(Event::Key(key)) => {
+            if !application.on_key(ctx, key) {
+                return None;
+            }
+        }
+        Ok(Event::Resize(width, height)) => {
+            ctx.viewport_size = (width, height);
+        }
+        Ok(Event::Response(response)) => application.on_response(ctx, response),
+        Ok(Event::ModeChange(mode, info)) => application.mode.enter_mode(ctx, mode, info),
+        Ok(Event::ModeRevert) => application.mode.revert_mode(ctx),
+        Err(mpsc::RecvTimeoutError::Timeout) => return Some(false),
+        Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+    }
+    Some(true)
+}
+
 pub fn run(platform_event_reader: PlatformEventReader, backend: Arc<dyn Backend>) {
     let (event_sender, event_receiver) = mpsc::channel();
 
@@ -161,29 +186,25 @@ pub fn run(platform_event_reader: PlatformEventReader, backend: Arc<dyn Backend>
 
     const TIMEOUT: Duration = Duration::from_millis(100);
 
-    loop {
+    'main: loop {
         let event = if application.is_waiting_response() {
             event_receiver.recv_timeout(TIMEOUT)
         } else {
             event_receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         };
 
-        let mut draw_body = true;
+        let mut draw_body = match handle_event(&mut application, &mut ctx, event) {
+            Some(draw_body) => draw_body,
+            None => break, // quit the appication
+        };
 
-        match event {
-            Ok(Event::Key(key)) => {
-                if !application.on_key(&ctx, key) {
-                    break; // quit the appication
-                }
+        // A drag or a turn of the wheel brings many events at once. Only the screen after the last
+        // of them is worth drawing, so the ones that are already waiting are handled first.
+        while let Ok(event) = event_receiver.try_recv() {
+            match handle_event(&mut application, &mut ctx, Ok(event)) {
+                Some(draw) => draw_body |= draw,
+                None => break 'main,
             }
-            Ok(Event::Resize(width, height)) => {
-                ctx.viewport_size = (width, height);
-            }
-            Ok(Event::Response(response)) => application.on_response(&ctx, response),
-            Ok(Event::ModeChange(mode, info)) => application.mode.enter_mode(&ctx, mode, info),
-            Ok(Event::ModeRevert) => application.mode.revert_mode(&ctx),
-            Err(mpsc::RecvTimeoutError::Timeout) => draw_body = false,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
         let mut drawer = Drawer::new(stdout_buf, ctx.viewport_size);

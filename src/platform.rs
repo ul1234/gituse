@@ -497,6 +497,11 @@ impl Platform {
         let output_handle_original_mode =
             Self::swap_console_mode(output_handle, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
 
+        // Ask the terminal for the mouse here, where the mouse input is read: the program asks for
+        // it only on the platform that can read it, and gives it back when this is dropped, also
+        // when the program ends early.
+        write_to_terminal(crate::ui::ENABLE_MOUSE_CODE);
+
         Some((Self { input_handle_original_mode, output_handle_original_mode }, PlatformEventReader))
     }
 
@@ -544,6 +549,9 @@ impl Platform {
 #[cfg(windows)]
 impl Drop for Platform {
     fn drop(&mut self) {
+        // before the output mode goes back: the sequence needs the virtual terminal processing
+        write_to_terminal(crate::ui::DISABLE_MOUSE_CODE);
+
         if let Some(handle) = Platform::get_std_handle(STD_INPUT_HANDLE) {
             Platform::set_console_mode(handle, self.input_handle_original_mode);
         }
@@ -551,6 +559,14 @@ impl Drop for Platform {
             Platform::set_console_mode(handle, self.output_handle_original_mode);
         }
     }
+}
+
+#[cfg(windows)]
+fn write_to_terminal(bytes: &[u8]) {
+    use std::io::Write;
+
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(bytes).and_then(|_| stdout.flush());
 }
 
 #[cfg(windows)]

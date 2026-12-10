@@ -308,7 +308,7 @@ impl Mode {
     // Rows of the diff that is shown, 0 when there is none.
     fn diff_len(&self) -> usize {
         match self.diff_patch() {
-            Some(patch) if self.side_by_side => patch.split.len(),
+            Some(patch) if self.side_by_side => patch.split_view().rows.len(),
             Some(patch) => patch.unified.len(),
             None => 0,
         }

@@ -10,7 +10,7 @@ pub static ENTER_ALTERNATE_BUFFER_CODE: &[u8] = b"\x1b[?1049h";
 pub static EXIT_ALTERNATE_BUFFER_CODE: &[u8] = b"\x1b[?1049l";
 // Ask the terminal to send mouse presses and the wheel (1000) with the numbers as text (1006).
 // The console would also ask for them when its mouse input flag is set, but not every terminal
-// that hosts it passes that on.
+// that hosts it passes that on. Written by the platform code that reads the mouse input.
 // 1002 adds the moves while a button is down, for the selection of text.
 pub static ENABLE_MOUSE_CODE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 pub static DISABLE_MOUSE_CODE: &[u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l";
