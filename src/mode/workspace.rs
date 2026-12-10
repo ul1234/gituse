@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    hash::Hash,
     ops::Deref,
     sync::Arc,
     thread,
@@ -79,6 +80,9 @@ enum Focus {
     Files,
     Diff,
 }
+// The panes, in the order they are drawn.
+const PANES: [Focus; 3] = [Focus::Files, Focus::Commits, Focus::Diff];
+
 impl Default for Focus {
     fn default() -> Self {
         Self::Commits
@@ -157,11 +161,6 @@ impl Mode {
         }
     }
 
-    // The branch whose commits a comparison leaves out: the same as the commit list does.
-    fn hidden_branch(&self) -> Option<String> {
-        self.base().map(str::to_owned)
-    }
-
     // Rows of the commit pane that can hold commits (the filter text takes one row).
     fn visible_height(&self, ctx: &ModeContext) -> usize {
         let rows = Layout::new(ctx.viewport_size).commits.inner_height();
@@ -187,14 +186,12 @@ impl Mode {
     fn selected_source(&self) -> Option<DiffSource> {
         let entry = self.selected_entry()?;
         if entry.is_worktree() {
-            return Some(DiffSource::Worktree { from: self.marked.clone(), hide: self.hidden_branch() });
+            return Some(DiffSource::Worktree { from: self.marked.clone(), hide: self.base() });
         }
 
         let hash = self.selected_commit()?.to_owned();
         match &self.marked {
-            Some(marked) if *marked != hash => {
-                Some(DiffSource::Range { from: marked.clone(), to: hash, hide: self.hidden_branch() })
-            }
+            Some(marked) if *marked != hash => Some(DiffSource::Range { from: marked.clone(), to: hash, hide: self.base() }),
             _ => Some(DiffSource::Commit(hash)),
         }
     }
@@ -336,9 +333,14 @@ impl Mode {
 
         if !self.diff_cache.contains_key(&key) && self.diff_pending.is_none() {
             self.diff_pending = Some(key.clone());
+            // a new file git does not know yet is shown from the file itself
+            let untracked = matches!(
+                self.tree_rows.get(self.file_select.cursor),
+                Some(TreeRow { kind: TreeRowKind::File { status: FileStatus::Untracked, .. }, .. })
+            );
             let ctx = ctx.clone();
             thread::spawn(move || {
-                let result = ctx.backend.file_diff(&key.0, &key.1).map(|text| parse_diff(&text));
+                let result = ctx.backend.file_diff(&key.0, &key.1, untracked).map(|text| parse_diff(&text));
                 ctx.event_sender.send_response(ModeResponse::Workspace(Response::Diff(key, result)));
             });
         }
@@ -457,19 +459,14 @@ impl Mode {
         // the toggle actions of the select menu (space, a) are not used here
         self.file_select.on_key(self.tree_rows.len(), available_height, key);
 
-        // for a folder under the cursor: its path and if it is closed
-        let (dir, is_file) = match self.tree_rows.get(self.file_select.cursor) {
-            Some(TreeRow { kind: TreeRowKind::Dir { path, collapsed }, .. }) => (Some((path.clone(), *collapsed)), false),
-            Some(TreeRow { kind: TreeRowKind::File { .. }, .. }) => (None, true),
-            None => (None, false),
-        };
-        match (key, dir) {
+        let kind = self.tree_rows.get(self.file_select.cursor).map(|row| row.kind.clone());
+        match (key, kind) {
             // open or close a folder; Right only opens, Left only closes
-            (Key::Enter | Key::Char(' '), Some((path, _)))
-            | (Key::Right, Some((path, true)))
-            | (Key::Left, Some((path, false))) => self.toggle_folder(path),
+            (Key::Enter | Key::Char(' '), Some(TreeRowKind::Dir { path, .. }))
+            | (Key::Right, Some(TreeRowKind::Dir { path, collapsed: true }))
+            | (Key::Left, Some(TreeRowKind::Dir { path, collapsed: false })) => self.toggle_folder(path),
             // go and read the diff of the file
-            (Key::Enter | Key::Right, None) if is_file => self.focus = Focus::Diff,
+            (Key::Enter | Key::Right, Some(TreeRowKind::File { .. })) => self.focus = Focus::Diff,
             // nothing left to close: give the keys back to the commit list
             (Key::Left, _) => self.focus = Focus::Commits,
             _ => (),
@@ -511,14 +508,15 @@ impl Mode {
 
     // The pane under the mouse (the border included).
     fn pane_at(layout: &Layout, x: u16, y: u16) -> Option<Focus> {
-        if layout.files.contains(x, y) {
-            Some(Focus::Files)
-        } else if layout.commits.contains(x, y) {
-            Some(Focus::Commits)
-        } else if layout.diff.contains(x, y) {
-            Some(Focus::Diff)
-        } else {
-            None
+        PANES.iter().copied().find(|&pane| Self::pane_rect(layout, pane).contains(x, y))
+    }
+
+    // The keys for one pane, the one that has the focus or the one under the wheel.
+    fn on_key_pane(&mut self, ctx: &ModeContext, pane: Focus, key: Key) -> ModeStatus {
+        match pane {
+            Focus::Commits => self.on_key_commits(ctx, key),
+            Focus::Files => self.on_key_files(ctx, key),
+            Focus::Diff => self.on_key_diff(ctx, key),
         }
     }
 
@@ -544,7 +542,26 @@ impl Mode {
         match pane {
             Focus::Files => self.file_lines(rect.inner_height()),
             Focus::Commits => self.commit_lines(rect.inner_height()),
-            Focus::Diff => self.diff_pane(rect.inner_width(), rect.inner_height()).1,
+            Focus::Diff => self.diff_rows(rect.inner_width(), rect.inner_height()),
+        }
+    }
+
+    fn pane_title(&self, pane: Focus) -> String {
+        match pane {
+            Focus::Files => {
+                let file_count = self.tree_entries().len();
+                let label = self.source_label();
+                if file_count > 0 {
+                    format!("Files{} ({})", label, file_count)
+                } else {
+                    format!("Files{}", label)
+                }
+            }
+            Focus::Commits => {
+                let base = self.marked.as_ref().map(|marked| format!(" base:{}", marked)).unwrap_or_default();
+                format!("Commits [{}]{}", if self.show_all { "all" } else { "mine" }, base)
+            }
+            Focus::Diff => self.diff_title(),
         }
     }
 
@@ -616,12 +633,10 @@ impl Mode {
                     // three rows a turn, as the terminals do
                     let key = if mouse.kind == MouseKind::ScrollUp { Key::Up } else { Key::Down };
                     for _ in 0..WHEEL_ROWS {
-                        match pane {
-                            Focus::Commits => self.on_key_commits(ctx, key),
-                            Focus::Files => self.on_key_files(ctx, key),
-                            Focus::Diff => self.on_key_diff(ctx, key),
-                        };
+                        self.on_key_pane(ctx, pane, key);
                     }
+                    // the painted text would stay where it is while the text under it moves
+                    self.selecting = None;
                 }
             }
             MouseKind::Press | MouseKind::DoublePress => {
@@ -760,25 +775,34 @@ impl Mode {
         lines
     }
 
-    // Title and rows of the right pane: the diff of the file under the tree cursor, or the commit
-    // details when there is no such file.
-    fn diff_pane(&self, width: usize, height: usize) -> (String, Vec<Line>) {
+    // Title of the right pane: the file of the diff, or details when there is no such file.
+    fn diff_title(&self) -> String {
         let key = match self.diff_target() {
             Some(key) => key,
-            None => return ("Details".to_owned(), self.detail_lines()),
+            None => return "Details".to_owned(),
         };
 
-        let lines = match self.diff_cache.get(&key) {
-            Some(Ok(patch)) if self.side_by_side => patch.split_lines(self.diff_scroll, height, width, self.diff_hscroll),
-            Some(Ok(patch)) => patch.unified_lines(self.diff_scroll, height, self.diff_hscroll),
-            Some(Err(error)) => error_lines(error).collect(),
-            None => vec![Line::plain(Color::DarkYellow, "loading...")],
-        };
         // the file name first: the title is cut on the right when the path is long
         let name = key.1.rsplit('/').next().unwrap_or(&key.1);
         let view = if self.side_by_side { "split" } else { "unified" };
         let shifted = if self.diff_hscroll > 0 { format!(", col {}", self.diff_hscroll) } else { String::new() };
-        (format!("Diff ({}{}): {}  {}", view, shifted, name, key.1), lines)
+        format!("Diff ({}{}): {}  {}", view, shifted, name, key.1)
+    }
+
+    // Rows of the right pane: the diff of the file under the tree cursor, or the commit details
+    // when there is no such file.
+    fn diff_rows(&self, width: usize, height: usize) -> Vec<Line> {
+        let key = match self.diff_target() {
+            Some(key) => key,
+            None => return self.detail_lines(),
+        };
+
+        match self.diff_cache.get(&key) {
+            Some(Ok(patch)) if self.side_by_side => patch.split_lines(self.diff_scroll, height, width, self.diff_hscroll),
+            Some(Ok(patch)) => patch.unified_lines(self.diff_scroll, height, self.diff_hscroll),
+            Some(Err(error)) => error_lines(error).collect(),
+            None => vec![Line::plain(Color::DarkYellow, "loading...")],
+        }
     }
 
     fn detail_lines(&self) -> Vec<Line> {
@@ -862,11 +886,9 @@ impl ModeTrait for Mode {
         }
 
         let before = self.selected_source();
-        let status = match (key, self.focus) {
-            (Key::Mouse(mouse), _) => self.on_mouse(ctx, mouse),
-            (_, Focus::Commits) => self.on_key_commits(ctx, key),
-            (_, Focus::Files) => self.on_key_files(ctx, key),
-            (_, Focus::Diff) => self.on_key_diff(ctx, key),
+        let status = match key {
+            Key::Mouse(mouse) => self.on_mouse(ctx, mouse),
+            _ => self.on_key_pane(ctx, self.focus, key),
         };
 
         // Coming to the uncommitted changes (or marking a base while on them): look at the working
@@ -919,16 +941,12 @@ impl ModeTrait for Mode {
             }
             Response::Files(hash, result) => {
                 self.files_pending = None;
-                if self.files_cache.len() >= FILES_CACHE_MAX_LEN {
-                    self.files_cache.clear();
-                }
+                evict_all_but(&mut self.files_cache, FILES_CACHE_MAX_LEN, self.tree_source.as_ref());
                 self.files_cache.insert(hash, result.map(Arc::new));
             }
             Response::Diff(key, result) => {
                 self.diff_pending = None;
-                if self.diff_cache.len() >= DIFF_CACHE_MAX_LEN {
-                    self.diff_cache.clear();
-                }
+                evict_all_but(&mut self.diff_cache, DIFF_CACHE_MAX_LEN, self.diff_shown.as_ref());
                 self.diff_cache.insert(key, result.map(Arc::new));
             }
         }
@@ -983,22 +1001,20 @@ impl ModeTrait for Mode {
     fn draw(&self, drawer: &mut Drawer) {
         let layout = Layout::new(drawer.viewport_size);
 
-        let file_count = self.tree_entries().len();
-        let label = self.source_label();
-        let title = if file_count > 0 { format!("Files{} ({})", label, file_count) } else { format!("Files{}", label) };
-        let mut lines = self.file_lines(layout.files.inner_height());
-        self.paint_selection(Focus::Files, layout.files, &mut lines);
-        drawer.pane(layout.files, &title, self.focus == Focus::Files, &lines);
+        for pane in PANES {
+            let rect = Self::pane_rect(&layout, pane);
+            let mut lines = self.pane_lines(pane, &layout);
+            self.paint_selection(pane, rect, &mut lines);
+            drawer.pane(rect, &self.pane_title(pane), self.focus == pane, &lines);
+        }
+    }
+}
 
-        let base = self.marked.as_ref().map(|marked| format!(" base:{}", marked)).unwrap_or_default();
-        let title = format!("Commits [{}]{}", if self.show_all { "all" } else { "mine" }, base);
-        let mut lines = self.commit_lines(layout.commits.inner_height());
-        self.paint_selection(Focus::Commits, layout.commits, &mut lines);
-        drawer.pane(layout.commits, &title, self.focus == Focus::Commits, &lines);
-
-        let (title, mut lines) = self.diff_pane(layout.diff.inner_width(), layout.diff.inner_height());
-        self.paint_selection(Focus::Diff, layout.diff, &mut lines);
-        drawer.pane(layout.diff, &title, self.focus == Focus::Diff, &lines);
+// Make room in a cache that is full by dropping all of it but the entry that is on the screen,
+// which would otherwise be asked from git again at once.
+fn evict_all_but<K: Hash + Eq, V>(cache: &mut HashMap<K, V>, max_len: usize, keep: Option<&K>) {
+    if cache.len() >= max_len {
+        cache.retain(|key, _| Some(key) == keep);
     }
 }
 

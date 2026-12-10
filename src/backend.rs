@@ -16,7 +16,7 @@ pub const BASE_BRANCH: &str = "origin/lte_cue_system_int";
 
 /// Hash of the virtual first entry of the commit list, the uncommitted changes. It is no hex, so
 /// it can not be the hash of a commit.
-pub const WORKTREE_HASH: &str = "worktree";
+const WORKTREE_HASH: &str = "worktree";
 
 /// Two states of the repository to compare. The file list and the file diffs are made for one.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -27,10 +27,10 @@ pub enum DiffSource {
     /// With `hide` set (a branch), only the files of the commits from `from` to `to`, not in
     /// `hide` and no merges are listed: the commits of the "mine" list. The changes that came in
     /// from `hide` with a merge are left out.
-    Range { from: String, to: String, hide: Option<String> },
+    Range { from: String, to: String, hide: Option<&'static str> },
     /// The working tree (staged, unstaged and new files) against the state before the commit
     /// `from`, HEAD when `from` is None. `hide` as for `Range`.
-    Worktree { from: Option<String>, hide: Option<String> },
+    Worktree { from: Option<String>, hide: Option<&'static str> },
 }
 impl DiffSource {
     pub fn is_worktree(&self) -> bool {
@@ -224,7 +224,8 @@ pub trait Backend: 'static + Send + Sync {
     /// Files that differ in `source` (for a commit, against its first parent).
     fn changed_files(&self, source: &DiffSource) -> BackendResult<Vec<RevisionEntry>>;
     /// Patch of one of those files.
-    fn file_diff(&self, source: &DiffSource, path: &str) -> BackendResult<String>;
+    /// `untracked` is for a new file of the working tree that git does not know yet.
+    fn file_diff(&self, source: &DiffSource, path: &str, untracked: bool) -> BackendResult<String>;
 
     fn branches(&self) -> BackendResult<Vec<BranchEntry>>;
     fn new_branch(&self, name: &str) -> BackendResult<()>;
@@ -262,10 +263,14 @@ impl Process {
             Err(error) => return Err(format!("could not wait for process: {}", error)),
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
         if output.status.code().map_or(false, |code| success_codes.contains(&code)) {
-            Ok(stdout.into())
+            // the output is moved, not copied, when it is valid UTF-8 (a diff can be big)
+            Ok(match String::from_utf8(output.stdout) {
+                Ok(text) => text,
+                Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            })
         } else {
+            let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let mut error = String::new();
             error.push_str(&stdout);

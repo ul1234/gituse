@@ -1,6 +1,7 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 use super::{
@@ -341,7 +342,7 @@ impl Backend for Git {
                 // people did on the base branch and a merge brought in. Keep the files that
                 // the commits of the list touched. The two git processes run at the same time.
                 let diff = Process::spawn("git", &["diff", "--name-status", "--no-renames", "-z", from, to, "--"])?;
-                let own = hide.as_ref().map(|hide| own_commits_files(from, to, hide)).transpose()?;
+                let own = hide.map(|hide| own_commits_files(from, to, hide)).transpose()?;
 
                 let mut entries = parse_name_status(&diff.wait()?);
                 if let Some(own) = own {
@@ -354,8 +355,7 @@ impl Backend for Git {
             DiffSource::Worktree { from, hide } => {
                 // "git diff" does not know the new files that are not added yet: ask for them
                 // too. All git processes run at the same time.
-                let base = base_of_worktree(from.as_deref());
-                let base = base.as_str();
+                let base = &base_of_worktree(from.as_deref());
                 let tracked = Process::spawn("git", &["diff", "--name-status", "--no-renames", "-z", base, "--"])?;
                 let untracked = Process::spawn("git", &["ls-files", "--others", "--exclude-standard", "-z"])?;
                 // as for a range: what is committed counts only when an own commit touched it,
@@ -382,10 +382,16 @@ impl Backend for Git {
         }
     }
 
-    fn file_diff(&self, source: &DiffSource, path: &str) -> BackendResult<String> {
-        // Same options as `changed_files`, so the patch is against the same side as the file
-        // list. --no-color and --no-ext-diff keep a user config from adding escapes or running
-        // another tool.
+    fn file_diff(&self, source: &DiffSource, path: &str, untracked: bool) -> BackendResult<String> {
+        // A new file that is not added yet is in no revision: show all of it as added.
+        if untracked {
+            return Process::spawn("git", &["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", path])?
+                .wait_diff();
+        }
+
+        // Same sides as `changed_files`, so the patch is against the same state as the file list.
+        // --no-color and --no-ext-diff keep a user config from adding escapes or running another
+        // tool.
         match source {
             DiffSource::Commit(revision) => {
                 let patch = Process::spawn(
@@ -407,24 +413,13 @@ impl Backend for Git {
             }
             DiffSource::Range { from, to, .. } => {
                 let from = &before(from);
-                let patch =
-                    Process::spawn("git", &["diff", "--no-renames", "--no-color", "--no-ext-diff", from, to, "--", path])?
-                        .wait()?;
+                let patch = diff_patch(&[from, to], path)?;
                 Ok(complete_hunk_names(patch, &format!("{}:{}", from, path)))
             }
             DiffSource::Worktree { from, .. } => {
-                let base = base_of_worktree(from.as_deref());
-                let base = base.as_str();
-                let patch =
-                    Process::spawn("git", &["diff", "--no-renames", "--no-color", "--no-ext-diff", base, "--", path])?
-                        .wait()?;
-                if !patch.is_empty() {
-                    return Ok(complete_hunk_names(patch, &format!("{}:{}", base, path)));
-                }
-                // no change against the revision: the file is new and not added yet, show all of
-                // it as added
-                Process::spawn("git", &["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", path])?
-                    .wait_diff()
+                let base = &base_of_worktree(from.as_deref());
+                let patch = diff_patch(&[base], path)?;
+                Ok(complete_hunk_names(patch, &format!("{}:{}", base, path)))
             }
         }
     }
@@ -498,11 +493,30 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 // The state just before the commit `revision`: its first parent, nothing for the first commit.
 // A comparison that starts at a commit takes its changes in, so it starts here.
 fn before(revision: &str) -> String {
+    // A commit never gets another parent, and the answer is asked for by every file list and
+    // every file diff, each of them on a thread of its own: keep it.
+    static KNOWN: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    if let Some(hash) = known.lock().unwrap().get(revision) {
+        return hash.clone();
+    }
+
     let parent = format!("{}^", revision);
-    match Process::spawn("git", &["rev-parse", "--verify", "--quiet", &parent]).and_then(Process::wait) {
+    let hash = match Process::spawn("git", &["rev-parse", "--verify", "--quiet", &parent]).and_then(Process::wait) {
         Ok(hash) => hash.trim().to_owned(),
         Err(_) => EMPTY_TREE.to_owned(),
-    }
+    };
+    known.lock().unwrap().insert(revision.to_owned(), hash.clone());
+    hash
+}
+
+// The patch of one file between two revisions, or the first revision and the working tree when
+// there is only one.
+fn diff_patch(revisions: &[&str], path: &str) -> BackendResult<String> {
+    let mut args = vec!["diff", "--no-renames", "--no-color", "--no-ext-diff"];
+    args.extend_from_slice(revisions);
+    args.extend_from_slice(&["--", path]);
+    Process::spawn("git", &args)?.wait()
 }
 
 // What the working tree is compared with: the changes of the commit `from` are part of it, so
@@ -577,10 +591,12 @@ fn split_hunk_header(line: &str) -> Option<(&str, &str, usize)> {
 fn own_commits_files(from: &str, to: &str, hide: &str) -> BackendResult<Process> {
     let not_from = format!("^{}", from);
     let not_hide = format!("^{}", hide);
-    Process::spawn(
-        "git",
-        &["log", "--no-merges", "--name-only", "--no-renames", "-z", "--format=", to, &not_from, &not_hide, "--"],
-    )
+    let mut args = vec!["log", "--no-merges", "--name-only", "--no-renames", "-z", "--format=", to, &not_hide, "--"];
+    // before the first commit there is nothing to leave out, and the empty tree is no commit
+    if from != EMPTY_TREE {
+        args.insert(args.len() - 1, &not_from);
+    }
+    Process::spawn("git", &args)
 }
 
 // The names of a NUL separated list.
