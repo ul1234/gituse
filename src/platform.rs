@@ -17,7 +17,8 @@ use winapi::{
             GetConsoleScreenBufferInfo, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
         },
         wincontypes::{
-            KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, WINDOW_BUFFER_SIZE_EVENT,
+            KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, SHIFT_PRESSED,
+            WINDOW_BUFFER_SIZE_EVENT,
         },
         winnt::HANDLE,
         winuser::{
@@ -40,6 +41,8 @@ pub enum Key {
     PageUp,
     PageDown,
     Tab,
+    // Shift+Tab
+    BackTab,
     Delete,
     Char(char),
     Ctrl(char),
@@ -165,6 +168,7 @@ impl PlatformEventReader {
                 | &[0x1b, b'[', b'F', ref rest @ ..]
                 | &[0x1b, b'O', b'F', ref rest @ ..] => (Key::End, rest),
                 &[0x1b, b'[', b'3', b'~', ref rest @ ..] => (Key::Delete, rest),
+                &[0x1b, b'[', b'Z', ref rest @ ..] => (Key::BackTab, rest),
                 &[0x1b, ref rest @ ..] => (Key::Esc, rest),
                 &[0x8, ref rest @ ..] => (Key::Backspace, rest),
                 &[b'\r', ref rest @ ..] => (Key::Enter, rest),
@@ -530,6 +534,7 @@ impl PlatformEventReader {
                         VK_END => Key::End,
                         VK_PRIOR => Key::PageUp,
                         VK_NEXT => Key::PageDown,
+                        VK_TAB if control_key_state & SHIFT_PRESSED != 0 => Key::BackTab,
                         VK_TAB => Key::Tab,
                         VK_DELETE => Key::Delete,
                         VK_F1..=VK_F24 => continue,

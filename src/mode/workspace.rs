@@ -574,12 +574,13 @@ impl ModeTrait for Mode {
     }
 
     fn on_key(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
-        // Tab moves the keys on to the next pane (unless the filter text is being typed)
-        if key == Key::Tab && !self.filter.has_focus() {
-            self.focus = match self.focus {
-                Focus::Commits => Focus::Files,
-                Focus::Files => Focus::Diff,
-                Focus::Diff => Focus::Commits,
+        // Tab moves the keys on to the next pane clockwise (files, diff, commits), Shift+Tab
+        // counterclockwise, unless the filter text is being typed
+        if matches!(key, Key::Tab | Key::BackTab) && !self.filter.has_focus() {
+            self.focus = match (self.focus, key == Key::Tab) {
+                (Focus::Files, true) | (Focus::Commits, false) => Focus::Diff,
+                (Focus::Diff, true) | (Focus::Files, false) => Focus::Commits,
+                (Focus::Commits, true) | (Focus::Diff, false) => Focus::Files,
             };
             return ModeStatus { pending_input: false };
         }
@@ -661,17 +662,17 @@ impl ModeTrait for Mode {
         match self.focus {
             Focus::Commits => {
                 let left_help = "[c]checkout [enter]details [f]fetch [p]pull [P]push [g]gerrit [r]reset [R]reset to remote";
-                let right_help = "[tab]files [o]mine/all [arrows]move [ctrl+f]filter";
+                let right_help = "[tab/shift+tab]switch pane [o]mine/all [arrows]move [ctrl+f]filter";
                 (name, left_help, right_help)
             }
             Focus::Files => {
                 let left_help = "[enter]open folder/read diff [right]open [left]close/back to commits";
-                let right_help = "[tab]diff [arrows]move";
+                let right_help = "[tab/shift+tab]switch pane [arrows]move";
                 (name, left_help, right_help)
             }
             Focus::Diff => {
                 let left_help = "[up/down]scroll [pgup/pgdn]page [home/end]top/bottom [left]back to files";
-                let right_help = "[tab]commits";
+                let right_help = "[tab/shift+tab]switch pane";
                 (name, left_help, right_help)
             }
         }
