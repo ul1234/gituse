@@ -137,6 +137,11 @@ impl Mode {
         }
     }
 
+    // The branch whose commits a comparison leaves out: the same as the commit list does.
+    fn hidden_branch(&self) -> Option<String> {
+        self.base().map(str::to_owned)
+    }
+
     // Rows of the commit pane that can hold commits (the filter text takes one row).
     fn visible_height(&self, ctx: &ModeContext) -> usize {
         let rows = Layout::new(ctx.viewport_size).commits.inner_height();
@@ -162,12 +167,14 @@ impl Mode {
     fn selected_source(&self) -> Option<DiffSource> {
         let entry = self.selected_entry()?;
         if entry.is_worktree() {
-            return Some(DiffSource::Worktree(self.marked.clone()));
+            return Some(DiffSource::Worktree { from: self.marked.clone(), hide: self.hidden_branch() });
         }
 
         let hash = self.selected_commit()?.to_owned();
         match &self.marked {
-            Some(marked) if *marked != hash => Some(DiffSource::Range(marked.clone(), hash)),
+            Some(marked) if *marked != hash => {
+                Some(DiffSource::Range { from: marked.clone(), to: hash, hide: self.hidden_branch() })
+            }
             _ => Some(DiffSource::Commit(hash)),
         }
     }
@@ -175,9 +182,9 @@ impl Mode {
     // Words for the title of the file pane: what the files are the changes of.
     fn source_label(&self) -> String {
         match self.selected_source() {
-            Some(DiffSource::Range(from, to)) => format!(" {}..{}", from, to),
-            Some(DiffSource::Worktree(None)) => " uncommitted".to_owned(),
-            Some(DiffSource::Worktree(Some(from))) => format!(" {}..uncommitted", from),
+            Some(DiffSource::Range { from, to, .. }) => format!(" {}..{}", from, to),
+            Some(DiffSource::Worktree { from: None, .. }) => " uncommitted".to_owned(),
+            Some(DiffSource::Worktree { from: Some(from), .. }) => format!(" {}..uncommitted", from),
             _ => String::new(),
         }
     }

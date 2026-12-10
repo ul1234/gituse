@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use super::{
     Backend, BackendResult, BranchEntry, DiffSource, FileStatus, LogEntry, Process, RevisionEntry, RevisionInfo, StashEntry,
@@ -320,32 +323,60 @@ impl Backend for Git {
 
     fn changed_files(&self, source: &DiffSource) -> BackendResult<Vec<RevisionEntry>> {
         // -z gives "status NUL name NUL"
-        let output = match source {
+        match source {
             // "git show" also handles the root commit and shows a merge commit against its first
             // parent. The empty format drops the commit message.
-            DiffSource::Commit(revision) => Process::spawn(
-                "git",
-                &["show", "--first-parent", "--format=", "--name-status", "--no-renames", "-z", revision],
-            )?
-            .wait()?,
-            DiffSource::Range(from, to) => {
-                Process::spawn("git", &["diff", "--name-status", "--no-renames", "-z", from, to, "--"])?.wait()?
+            DiffSource::Commit(revision) => {
+                let output = Process::spawn(
+                    "git",
+                    &["show", "--first-parent", "--format=", "--name-status", "--no-renames", "-z", revision],
+                )?
+                .wait()?;
+                Ok(parse_name_status(&output))
             }
-            DiffSource::Worktree(base) => {
+            DiffSource::Range { from, to, hide } => {
+                // The tree difference holds everything that came in between, also what other
+                // people did on the base branch and a merge brought in. Keep the files that
+                // the commits of the list touched. The two git processes run at the same time.
+                let diff = Process::spawn("git", &["diff", "--name-status", "--no-renames", "-z", from, to, "--"])?;
+                let own = hide.as_ref().map(|hide| own_commits_files(from, to, hide)).transpose()?;
+
+                let mut entries = parse_name_status(&diff.wait()?);
+                if let Some(own) = own {
+                    let own = own.wait()?;
+                    let own: HashSet<&str> = nul_names(&own).collect();
+                    entries.retain(|entry| own.contains(entry.name.as_str()));
+                }
+                Ok(entries)
+            }
+            DiffSource::Worktree { from, hide } => {
                 // "git diff" does not know the new files that are not added yet: ask for them
-                // too. Both git processes run at the same time.
-                let base = base.as_deref().unwrap_or("HEAD");
+                // too. All git processes run at the same time.
+                let base = from.as_deref().unwrap_or("HEAD");
                 let tracked = Process::spawn("git", &["diff", "--name-status", "--no-renames", "-z", base, "--"])?;
                 let untracked = Process::spawn("git", &["ls-files", "--others", "--exclude-standard", "-z"])?;
+                // as for a range: what is committed counts only when an own commit touched it,
+                // what is not committed is always own
+                let own = match (from, hide) {
+                    (Some(from), Some(hide)) => Some((
+                        own_commits_files(from, "HEAD", hide)?,
+                        Process::spawn("git", &["diff", "--name-only", "-z", "HEAD", "--"])?,
+                    )),
+                    _ => None,
+                };
 
                 let mut entries = parse_name_status(&tracked.wait()?);
+                if let Some((committed, dirty)) = own {
+                    let (committed, dirty) = (committed.wait()?, dirty.wait()?);
+                    let keep: HashSet<&str> = nul_names(&committed).chain(nul_names(&dirty)).collect();
+                    entries.retain(|entry| keep.contains(entry.name.as_str()));
+                }
+
                 let untracked = untracked.wait()?;
-                let names = untracked.split('\0').filter(|name| !name.is_empty());
-                entries.extend(names.map(|name| RevisionEntry::new(name.into(), FileStatus::Untracked)));
-                return Ok(entries);
+                entries.extend(nul_names(&untracked).map(|name| RevisionEntry::new(name.into(), FileStatus::Untracked)));
+                Ok(entries)
             }
-        };
-        Ok(parse_name_status(&output))
+        }
     }
 
     fn file_diff(&self, source: &DiffSource, path: &str) -> BackendResult<String> {
@@ -358,11 +389,11 @@ impl Backend for Git {
                 &["show", "--first-parent", "--format=", "--no-renames", "--no-color", "--no-ext-diff", revision, "--", path],
             )?
             .wait(),
-            DiffSource::Range(from, to) => {
+            DiffSource::Range { from, to, .. } => {
                 Process::spawn("git", &["diff", "--no-renames", "--no-color", "--no-ext-diff", from, to, "--", path])?.wait()
             }
-            DiffSource::Worktree(base) => {
-                let base = base.as_deref().unwrap_or("HEAD");
+            DiffSource::Worktree { from, .. } => {
+                let base = from.as_deref().unwrap_or("HEAD");
                 let patch =
                     Process::spawn("git", &["diff", "--no-renames", "--no-color", "--no-ext-diff", base, "--", path])?
                         .wait()?;
@@ -438,6 +469,23 @@ impl Backend for Git {
         //Process::spawn("git", &["push", "--delete", remote.trim(), name])?.wait()?;
         Ok(())
     }
+}
+
+// Start "git log" listing the files touched by the commits of the "mine" list that lie between
+// `from` and `to`: no merges, nothing that `from` or `hide` already has. The names are NUL
+// separated, a file shows once for each commit that touched it.
+fn own_commits_files(from: &str, to: &str, hide: &str) -> BackendResult<Process> {
+    let not_from = format!("^{}", from);
+    let not_hide = format!("^{}", hide);
+    Process::spawn(
+        "git",
+        &["log", "--no-merges", "--name-only", "--no-renames", "-z", "--format=", to, &not_from, &not_hide, "--"],
+    )
+}
+
+// The names of a NUL separated list.
+fn nul_names(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\0').filter(|name| !name.is_empty())
 }
 
 // Parse the output of "git log" with the NUL separated template used in `log` and `log_since`.

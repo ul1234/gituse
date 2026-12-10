@@ -23,14 +23,17 @@ pub const WORKTREE_HASH: &str = "worktree";
 pub enum DiffSource {
     /// A commit against its first parent.
     Commit(String),
-    /// What changed from the first revision to the second one.
-    Range(String, String),
-    /// The working tree (staged, unstaged and new files) against a revision, HEAD when None.
-    Worktree(Option<String>),
+    /// What changed from one revision to another. With `hide` set (a branch), only the files of
+    /// the commits that are in `to`, not in `from`, not in `hide` and no merges are listed: the
+    /// commits of the "mine" list. The changes that came in from `hide` with a merge are left out.
+    Range { from: String, to: String, hide: Option<String> },
+    /// The working tree (staged, unstaged and new files) against a revision, HEAD when `from`
+    /// is None. `hide` as for `Range`.
+    Worktree { from: Option<String>, hide: Option<String> },
 }
 impl DiffSource {
     pub fn is_worktree(&self) -> bool {
-        matches!(self, Self::Worktree(_))
+        matches!(self, Self::Worktree { .. })
     }
 }
 
