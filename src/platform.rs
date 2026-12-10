@@ -15,7 +15,8 @@ use winapi::{
         winbase::{FILE_TYPE_CHAR, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         wincon::{
             GetConsoleScreenBufferInfo, DOUBLE_CLICK, ENABLE_EXTENDED_FLAGS, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_OUTPUT,
-            ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT, FROM_LEFT_1ST_BUTTON_PRESSED, MOUSE_WHEELED,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT, FROM_LEFT_1ST_BUTTON_PRESSED, MOUSE_MOVED,
+            MOUSE_WHEELED,
         },
         wincontypes::{
             KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, MOUSE_EVENT, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
@@ -33,6 +34,10 @@ use winapi::{
 pub enum MouseKind {
     // left button down
     Press,
+    // the mouse moved with the left button down
+    Drag,
+    // left button up
+    Release,
     // second left button down of a double click
     DoublePress,
     ScrollUp,
@@ -85,6 +90,42 @@ impl Key {
     pub fn is_back(&self) -> bool {
         matches!(self, Key::Left)
     }
+}
+
+/// Put `text` on the clipboard, false when that did not work. Only on Windows for now.
+#[cfg(windows)]
+pub fn set_clipboard_text(text: &str) -> bool {
+    use winapi::um::{
+        winbase::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        winuser::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, CF_UNICODETEXT},
+    };
+
+    // the clipboard of Windows wants UTF-16, a zero at the end and CR LF line ends
+    let wide: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == FALSE {
+            return false;
+        }
+        EmptyClipboard();
+
+        let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        let target = if memory.is_null() { std::ptr::null_mut() } else { GlobalLock(memory) as *mut u16 };
+        let ok = if target.is_null() {
+            false
+        } else {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+            GlobalUnlock(memory);
+            // the clipboard owns the memory after this
+            !SetClipboardData(CF_UNICODETEXT, memory).is_null()
+        };
+        CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_clipboard_text(_text: &str) -> bool {
+    false
 }
 
 // ========================================================= UNIX
@@ -597,12 +638,15 @@ impl PlatformEventReader {
                     let event = unsafe { event.Event.MouseEvent() };
                     let (x, y) = (event.dwMousePosition.X.max(0) as u16, event.dwMousePosition.Y.max(0) as u16);
 
-                    // Moves are not reported. A button event has no flag, or the double click
-                    // flag on the second press; releases come with the button bit cleared. The
-                    // wheel turns are in the flag, the direction is the sign of the high word.
+                    // Moves count only with the left button down. A button event has no flag, or
+                    // the double click flag on the second press; releases come with the button bit
+                    // cleared. The wheel turns are in the flag, the direction is the sign of the
+                    // high word.
                     let left_down = event.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED != 0;
                     let kind = match event.dwEventFlags {
                         0 if left_down => MouseKind::Press,
+                        0 => MouseKind::Release,
+                        MOUSE_MOVED if left_down => MouseKind::Drag,
                         DOUBLE_CLICK if left_down => MouseKind::DoublePress,
                         MOUSE_WHEELED if (event.dwButtonState >> 16) as i16 > 0 => MouseKind::ScrollUp,
                         MOUSE_WHEELED => MouseKind::ScrollDown,

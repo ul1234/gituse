@@ -10,6 +10,7 @@ pub mod file_tree;
 pub mod log;
 pub mod message_input;
 pub mod revision_details;
+pub mod selection;
 pub mod stash;
 pub mod stash_details;
 pub mod status;

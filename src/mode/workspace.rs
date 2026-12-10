@@ -10,10 +10,11 @@ use crate::{
     mode::{
         file_diff::{parse_diff, Patch},
         file_tree::{build_rows, TreeRow, TreeRowKind},
+        selection::Selection,
         *,
     },
-    platform::{Key, MouseEvent, MouseKind},
-    ui::{Color, Drawer, Layout, Line, Span},
+    platform::{set_clipboard_text, Key, MouseEvent, MouseKind},
+    ui::{Color, Drawer, Layout, Line, Rect, Span},
 };
 
 // Number of commits asked from git at once. The next page is loaded when the cursor reaches the
@@ -84,6 +85,17 @@ impl Default for Focus {
     }
 }
 
+// Text being selected with the mouse in a pane.
+#[derive(Clone, Debug)]
+struct Selecting {
+    pane: Focus,
+    selection: Selection,
+    // the button is down
+    dragging: bool,
+    // the press was the second of a double click
+    double: bool,
+}
+
 /// The main screen: files on the left top, commits on the left bottom, the diff on the right.
 /// The right pane shows the diff of the file under the cursor of the tree, or the details of the
 /// commit when the cursor is not on a file.
@@ -129,6 +141,11 @@ pub struct Mode {
     diff_hscroll: usize,
     // true: old and new file side by side, false: one column like "git diff"
     side_by_side: bool,
+
+    // text selected with the mouse, painted until the next key or press
+    selecting: Option<Selecting>,
+    // what was done with the mouse that the user should know, shown in the header
+    notice: String,
 }
 impl Mode {
     // The base branch to hide, None when the whole history is shown.
@@ -495,8 +512,99 @@ impl Mode {
         ModeStatus { pending_input: key == Key::Left }
     }
 
-    // A click puts the keys on the pane under the mouse and selects the row; the wheel scrolls the
-    // pane under the mouse, it does not take the keys.
+    // The pane under the mouse (the border included).
+    fn pane_at(layout: &Layout, x: u16, y: u16) -> Option<Focus> {
+        if layout.files.contains(x, y) {
+            Some(Focus::Files)
+        } else if layout.commits.contains(x, y) {
+            Some(Focus::Commits)
+        } else if layout.diff.contains(x, y) {
+            Some(Focus::Diff)
+        } else {
+            None
+        }
+    }
+
+    fn pane_rect(layout: &Layout, pane: Focus) -> Rect {
+        match pane {
+            Focus::Files => layout.files,
+            Focus::Commits => layout.commits,
+            Focus::Diff => layout.diff,
+        }
+    }
+
+    // The cell of a pane the mouse is on, (row, column) inside the border. Outside the pane it is
+    // the nearest cell inside, so a drag that leaves the pane still selects in it.
+    fn cell_in(rect: Rect, x: u16, y: u16) -> (usize, usize) {
+        let row = (y.saturating_sub(rect.y + 1) as usize).min(rect.inner_height().saturating_sub(1));
+        let col = (x.saturating_sub(rect.x + 1) as usize).min(rect.inner_width().saturating_sub(1));
+        (row, col)
+    }
+
+    // The rows of a pane as they are drawn.
+    fn pane_lines(&self, pane: Focus, layout: &Layout) -> Vec<Line> {
+        let rect = Self::pane_rect(layout, pane);
+        match pane {
+            Focus::Files => self.file_lines(rect.inner_height()),
+            Focus::Commits => self.commit_lines(rect.inner_height()),
+            Focus::Diff => self.diff_pane(rect.inner_width(), rect.inner_height()).1,
+        }
+    }
+
+    // Paint the selected text on the rows of `pane`, if it has the selection.
+    fn paint_selection(&self, pane: Focus, rect: Rect, lines: &mut Vec<Line>) {
+        match &self.selecting {
+            Some(selecting) if selecting.pane == pane && !selecting.selection.is_empty() => {
+                selecting.selection.apply(lines, rect.inner_width(), rect.inner_height())
+            }
+            _ => (),
+        }
+    }
+
+    // A click on a row: the folder opens or closes, a double click on a file goes to its diff.
+    // This is done when the button goes up, as a button that goes up on another cell is a selection.
+    fn click_row(&mut self, pane: Focus, row: usize, double: bool) {
+        if pane != Focus::Files {
+            return;
+        }
+        let index = self.file_select.scroll + row;
+        match self.tree_rows.get(index).map(|row| &row.kind) {
+            // the second press of a double click would close what the first one opened
+            Some(TreeRowKind::Dir { path, .. }) if !double => {
+                let path = path.clone();
+                self.toggle_folder(path);
+            }
+            Some(TreeRowKind::File { .. }) if double => self.focus = Focus::Diff,
+            _ => (),
+        }
+    }
+
+    // Put the cursor of `pane` on the row the mouse is on.
+    fn select_row(&mut self, pane: Focus, row: usize) {
+        match pane {
+            Focus::Commits => {
+                // the filter text takes the first row
+                let first_row = if self.filter.is_filtering() { 1 } else { 0 };
+                if let Some(row) = row.checked_sub(first_row) {
+                    let index = self.select.scroll + row;
+                    if index < self.filter.visible_indices().len() {
+                        self.select.cursor = index;
+                    }
+                }
+            }
+            Focus::Files => {
+                let index = self.file_select.scroll + row;
+                if index < self.tree_rows.len() {
+                    self.file_select.cursor = index;
+                }
+            }
+            Focus::Diff => (),
+        }
+    }
+
+    // A press puts the keys on the pane under the mouse and selects the row. Dragging from there
+    // selects text of the pane, which is put on the clipboard when the button goes up. The wheel
+    // scrolls the pane under the mouse, it does not take the keys.
     fn on_mouse(&mut self, ctx: &ModeContext, mouse: MouseEvent) -> ModeStatus {
         let layout = Layout::new(ctx.viewport_size);
 
@@ -505,61 +613,60 @@ impl Mode {
             return ModeStatus { pending_input: true };
         }
 
-        let pane = if layout.files.contains(mouse.x, mouse.y) {
-            Focus::Files
-        } else if layout.commits.contains(mouse.x, mouse.y) {
-            Focus::Commits
-        } else if layout.diff.contains(mouse.x, mouse.y) {
-            Focus::Diff
-        } else {
-            return ModeStatus { pending_input: false };
-        };
-
         match mouse.kind {
             MouseKind::ScrollUp | MouseKind::ScrollDown => {
-                // three rows a turn, as the terminals do
-                let key = if mouse.kind == MouseKind::ScrollUp { Key::Up } else { Key::Down };
-                for _ in 0..WHEEL_ROWS {
-                    match pane {
-                        Focus::Commits => self.on_key_commits(ctx, key),
-                        Focus::Files => self.on_key_files(ctx, key),
-                        Focus::Diff => self.on_key_diff(ctx, key),
-                    };
+                if let Some(pane) = Self::pane_at(&layout, mouse.x, mouse.y) {
+                    // three rows a turn, as the terminals do
+                    let key = if mouse.kind == MouseKind::ScrollUp { Key::Up } else { Key::Down };
+                    for _ in 0..WHEEL_ROWS {
+                        match pane {
+                            Focus::Commits => self.on_key_commits(ctx, key),
+                            Focus::Files => self.on_key_files(ctx, key),
+                            Focus::Diff => self.on_key_diff(ctx, key),
+                        };
+                    }
                 }
             }
             MouseKind::Press | MouseKind::DoublePress => {
-                self.focus = pane;
-                let double = mouse.kind == MouseKind::DoublePress;
-                match pane {
-                    Focus::Commits => {
-                        let rect = layout.commits;
-                        // the filter text takes the first row
-                        let first_row = if self.filter.is_filtering() { 1 } else { 0 };
-                        let row = rect.inner_row(mouse.x, mouse.y).and_then(|row| row.checked_sub(first_row));
-                        if let Some(row) = row {
-                            let index = self.select.scroll + row;
-                            if index < self.filter.visible_indices().len() {
-                                self.select.cursor = index;
-                            }
-                        }
+                self.selecting = None;
+                if let Some(pane) = Self::pane_at(&layout, mouse.x, mouse.y) {
+                    self.focus = pane;
+                    let cell = Self::cell_in(Self::pane_rect(&layout, pane), mouse.x, mouse.y);
+                    // a press on the border selects nothing
+                    if Self::pane_rect(&layout, pane).inner_row(mouse.x, mouse.y).is_some() {
+                        self.select_row(pane, cell.0);
+                        let double = mouse.kind == MouseKind::DoublePress;
+                        self.selecting = Some(Selecting { pane, selection: Selection::new(cell), dragging: true, double });
                     }
-                    Focus::Files => {
-                        let row = layout.files.inner_row(mouse.x, mouse.y).map(|row| self.file_select.scroll + row);
-                        if let Some(index) = row.filter(|&index| index < self.tree_rows.len()) {
-                            self.file_select.cursor = index;
-                            match &self.tree_rows[index].kind {
-                                // the second press of a double click would close what the first
-                                // one opened
-                                TreeRowKind::Dir { path, .. } if !double => {
-                                    let path = path.clone();
-                                    self.toggle_folder(path);
-                                }
-                                TreeRowKind::File { .. } if double => self.focus = Focus::Diff,
-                                _ => (),
-                            }
-                        }
+                }
+            }
+            MouseKind::Drag => {
+                if let Some(selecting) = self.selecting.as_mut().filter(|selecting| selecting.dragging) {
+                    let rect = Self::pane_rect(&layout, selecting.pane);
+                    selecting.selection.end = Self::cell_in(rect, mouse.x, mouse.y);
+                }
+            }
+            MouseKind::Release => {
+                let (pane, selection, double) = match self.selecting.as_mut().filter(|selecting| selecting.dragging) {
+                    Some(selecting) => {
+                        selecting.dragging = false;
+                        (selecting.pane, selecting.selection, selecting.double)
                     }
-                    Focus::Diff => (),
+                    None => return ModeStatus { pending_input: false },
+                };
+
+                if selection.is_empty() {
+                    // it was a click
+                    self.selecting = None;
+                    self.click_row(pane, selection.anchor.0, double);
+                } else {
+                    let rect = Self::pane_rect(&layout, pane);
+                    let text = selection.text(&self.pane_lines(pane, &layout), rect.inner_width());
+                    self.notice = if set_clipboard_text(&text) {
+                        format!("copied {} chars to the clipboard", text.chars().count())
+                    } else {
+                        "could not copy to the clipboard".to_owned()
+                    };
                 }
             }
         }
@@ -731,6 +838,12 @@ impl ModeTrait for Mode {
     }
 
     fn on_key(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
+        // a key ends the selection
+        if !matches!(key, Key::Mouse(_)) {
+            self.selecting = None;
+            self.notice.clear();
+        }
+
         // Tab moves the keys on to the next pane clockwise (files, diff, commits), Shift+Tab
         // counterclockwise, unless the filter text is being typed
         if matches!(key, Key::Tab | Key::BackTab) && !self.filter.has_focus() {
@@ -845,6 +958,11 @@ impl ModeTrait for Mode {
             State::Waiting(WaitOperation::Push) => "push",
         };
 
+        // what the mouse did is shown in place of the help until the next key
+        if !self.notice.is_empty() {
+            return (name, &self.notice, "");
+        }
+
         match self.focus {
             Focus::Commits => {
                 let left_help = "[m]mark base [c]checkout [enter]details [f]fetch [p]pull [P]push [g]gerrit [r]reset [R]reset to remote [M]merge";
@@ -870,13 +988,18 @@ impl ModeTrait for Mode {
         let file_count = self.tree_entries().len();
         let label = self.source_label();
         let title = if file_count > 0 { format!("Files{} ({})", label, file_count) } else { format!("Files{}", label) };
-        drawer.pane(layout.files, &title, self.focus == Focus::Files, &self.file_lines(layout.files.inner_height()));
+        let mut lines = self.file_lines(layout.files.inner_height());
+        self.paint_selection(Focus::Files, layout.files, &mut lines);
+        drawer.pane(layout.files, &title, self.focus == Focus::Files, &lines);
 
         let base = self.marked.as_ref().map(|marked| format!(" base:{}", marked)).unwrap_or_default();
         let title = format!("Commits [{}]{}", if self.show_all { "all" } else { "mine" }, base);
-        drawer.pane(layout.commits, &title, self.focus == Focus::Commits, &self.commit_lines(layout.commits.inner_height()));
+        let mut lines = self.commit_lines(layout.commits.inner_height());
+        self.paint_selection(Focus::Commits, layout.commits, &mut lines);
+        drawer.pane(layout.commits, &title, self.focus == Focus::Commits, &lines);
 
-        let (title, lines) = self.diff_pane(layout.diff.inner_width(), layout.diff.inner_height());
+        let (title, mut lines) = self.diff_pane(layout.diff.inner_width(), layout.diff.inner_height());
+        self.paint_selection(Focus::Diff, layout.diff, &mut lines);
         drawer.pane(layout.diff, &title, self.focus == Focus::Diff, &lines);
     }
 }

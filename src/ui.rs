@@ -11,8 +11,9 @@ pub static EXIT_ALTERNATE_BUFFER_CODE: &[u8] = b"\x1b[?1049l";
 // Ask the terminal to send mouse presses and the wheel (1000) with the numbers as text (1006).
 // The console would also ask for them when its mouse input flag is set, but not every terminal
 // that hosts it passes that on.
-pub static ENABLE_MOUSE_CODE: &[u8] = b"[?1000h[?1006h";
-pub static DISABLE_MOUSE_CODE: &[u8] = b"[?1006l[?1000l";
+// 1002 adds the moves while a button is down, for the selection of text.
+pub static ENABLE_MOUSE_CODE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+pub static DISABLE_MOUSE_CODE: &[u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 pub static HIDE_CURSOR_CODE: &[u8] = b"\x1b[?25l";
 pub static SHOW_CURSOR_CODE: &[u8] = b"\x1b[?25h";
 pub static RESET_STYLE_CODE: &[u8] = b"\x1b[0;49m";
@@ -148,11 +149,13 @@ impl Layout {
 /// A piece of text of one color, part of a pane row.
 pub struct Span {
     pub fg: Color,
+    // background of this piece only, the one of the row when None
+    pub bg: Option<Color>,
     pub text: String,
 }
 impl Span {
     pub fn new<S: Into<String>>(fg: Color, text: S) -> Self {
-        Self { fg, text: text.into() }
+        Self { fg, bg: None, text: text.into() }
     }
 }
 
@@ -373,10 +376,13 @@ impl Drawer {
                     if used >= inner_w {
                         break;
                     }
+                    set_background_color(&mut self.buf, span.bg.unwrap_or(line.bg));
                     set_foreground_color(&mut self.buf, span.fg);
                     used += self.push_clipped(&span.text, inner_w - used);
                 }
             }
+            // the rest of the row has the color of the row, not of the last piece
+            set_background_color(&mut self.buf, line.map(|l| l.bg).unwrap_or(Color::Black));
             self.buf.extend(std::iter::repeat(b' ').take(inner_w - used));
 
             self.set_colors(border_color, Color::Black);
