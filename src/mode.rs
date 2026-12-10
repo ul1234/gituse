@@ -5,6 +5,7 @@ use crate::{application::EventSender, backend::Backend, platform::Key, tool::*, 
 
 pub mod branches;
 pub mod diff;
+pub mod file_tree;
 pub mod log;
 pub mod message_input;
 pub mod revision_details;
@@ -12,6 +13,7 @@ pub mod stash;
 pub mod stash_details;
 pub mod status;
 pub mod tags;
+pub mod workspace;
 
 pub enum ModeResponse {
     Status(status::Response),
@@ -23,6 +25,7 @@ pub enum ModeResponse {
     Diff(diff::Response),
     StashDetails(stash_details::Response),
     _MessageInput(message_input::Response),
+    Workspace(workspace::Response),
 }
 impl ModeResponse {
     pub fn mode_kind(&self) -> ModeKind {
@@ -36,6 +39,7 @@ impl ModeResponse {
             ModeResponse::Diff(_) => ModeKind::Diff,
             ModeResponse::StashDetails(_) => ModeKind::StashDetails,
             ModeResponse::_MessageInput(_) => ModeKind::MessageInput,
+            ModeResponse::Workspace(_) => ModeKind::Workspace,
         }
     }
 }
@@ -51,10 +55,11 @@ pub enum Mode {
     Diff(diff::Mode),
     StashDetails(stash_details::Mode),
     MessageInput(message_input::Mode),
+    Workspace(workspace::Mode),
 }
 impl Default for Mode {
     fn default() -> Self {
-        Self::Status(status::Mode::default())
+        Self::Workspace(workspace::Mode::default())
     }
 }
 
@@ -70,6 +75,7 @@ impl Mode {
             ModeKind::Diff => Self::Diff(diff::Mode::default()),
             ModeKind::StashDetails => Self::StashDetails(stash_details::Mode::default()),
             ModeKind::MessageInput => Self::MessageInput(message_input::Mode::default()),
+            ModeKind::Workspace => Self::Workspace(workspace::Mode::default()),
         }
     }
 
@@ -84,6 +90,7 @@ impl Mode {
             Self::Diff(mode) => mode,
             Self::StashDetails(mode) => mode,
             Self::MessageInput(mode) => mode,
+            Self::Workspace(mode) => mode,
         }
     }
 
@@ -98,6 +105,7 @@ impl Mode {
             Self::Diff(_) => ModeKind::Diff,
             Self::StashDetails(_) => ModeKind::StashDetails,
             Self::MessageInput(_) => ModeKind::MessageInput,
+            Self::Workspace(_) => ModeKind::Workspace,
         }
     }
 }
@@ -125,7 +133,10 @@ impl ModeBuf {
 
     pub fn enter_mode(&mut self, ctx: &ModeContext, mode_kind: ModeKind, info: ModeChangeInfo) {
         if self.mode.mode_kind() != mode_kind {
-            log(format!("before enter mode to {:?}:\n {:?}\n", mode_kind, self.mode));
+            // The debug text of a mode holds all its lists: build it only when it will be written.
+            if LOG_TO_FILE_ENABLE {
+                log(format!("before enter mode to {:?}:\n {:?}\n", mode_kind, self.mode));
+            }
             self.history.push_back(self.mode.clone());
         }
         self.mode = Mode::default_from_mode_kind(mode_kind);
@@ -135,7 +146,9 @@ impl ModeBuf {
     pub fn revert_mode(&mut self, _ctx: &ModeContext) {
         //log(format!("revert: \n "));
         if let Some(mode) = self.history.pop_back() {
-            log(format!("revert to mode: \n {:?}\n", mode));
+            if LOG_TO_FILE_ENABLE {
+                log(format!("revert to mode: \n {:?}\n", mode));
+            }
             self.mode = mode;
         }
     }
@@ -188,10 +201,11 @@ pub enum ModeKind {
     Diff,
     StashDetails,
     MessageInput,
+    Workspace,
 }
 impl Default for ModeKind {
     fn default() -> Self {
-        Self::Status
+        Self::Workspace
     }
 }
 

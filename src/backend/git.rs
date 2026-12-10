@@ -9,6 +9,9 @@ use super::{
 
 pub struct Git;
 
+// Fields of one commit, separated by NUL: graph, hash, date, author, refs, subject (see `parse_log`).
+const LOG_TEMPLATE: &str = "--format=format:%x00%h%x00%as%x00%aN%x00%D%x00%s";
+
 impl Git {
     pub fn try_new() -> Option<(PathBuf, Self)> {
         let output = Process::spawn("git", &["rev-parse", "--show-toplevel"]).ok()?.wait().ok()?;
@@ -171,7 +174,6 @@ impl Backend for Git {
     fn log(&self, skip: usize, len: usize) -> BackendResult<(usize, Vec<LogEntry>)> {
         let skip_text = skip.to_string();
         let len = len.to_string();
-        let template = "--format=format:%x00%h%x00%as%x00%aN%x00%D%x00%s";
         let output = Process::spawn(
             "git",
             &[
@@ -184,26 +186,32 @@ impl Backend for Git {
                 &skip_text,
                 "--max-count",
                 &len,
-                template,
+                LOG_TEMPLATE,
             ],
         )?
         .wait()?;
 
-        let mut entries = Vec::new();
-        for line in output.lines() {
-            let mut splits = line.splitn(6, '\0');
+        Ok((skip, parse_log(&output)))
+    }
 
-            let graph = splits.next().unwrap_or("").into();
-            let hash = splits.next().unwrap_or("").into();
-            let date = splits.next().unwrap_or("").into();
-            let author = splits.next().unwrap_or("").into();
-            let refs = splits.next().unwrap_or("").into();
-            let message = splits.next().unwrap_or("").into();
+    fn log_since(&self, skip: usize, len: usize, base: Option<&str>) -> BackendResult<(usize, Vec<LogEntry>)> {
+        let base = match base {
+            Some(base) => base,
+            None => return self.log(skip, len),
+        };
 
-            entries.push(LogEntry { graph, hash, date, author, refs, message });
-        }
+        let skip_text = skip.to_string();
+        let len = len.to_string();
+        // "base..HEAD" is what HEAD has and base has not. This drops every tot commit that came
+        // in with a merge, and --no-merges drops the merge commits themselves.
+        let range = format!("{}..HEAD", base);
+        let output = Process::spawn(
+            "git",
+            &["log", "--decorate", "--no-merges", "--skip", &skip_text, "--max-count", &len, LOG_TEMPLATE, &range],
+        )?
+        .wait()?;
 
-        Ok((skip, entries))
+        Ok((skip, parse_log(&output)))
     }
 
     fn checkout(&self, revision: &str) -> BackendResult<()> {
@@ -306,24 +314,17 @@ impl Backend for Git {
 
         let message = message.wait()?.trim().into();
 
-        let changes = changes.wait()?;
-        let mut splits = changes.split('\0');
-
-        let mut entries = Vec::new();
-        loop {
-            let status = match splits.next() {
-                Some(status) if !status.is_empty() => parse_file_status(status),
-                _ => break,
-            };
-            let name = match splits.next() {
-                Some(name) => name.into(),
-                None => break,
-            };
-
-            entries.push(RevisionEntry::new(name, status));
-        }
-
+        let entries = parse_name_status(&changes.wait()?);
         Ok(RevisionInfo { message, entries })
+    }
+
+    fn changed_files(&self, revision: &str) -> BackendResult<Vec<RevisionEntry>> {
+        // "git show" also handles the root commit and shows a merge commit against its first
+        // parent. The empty format drops the commit message, -z gives "status NUL name NUL".
+        let output =
+            Process::spawn("git", &["show", "--first-parent", "--format=", "--name-status", "--no-renames", "-z", revision])?
+                .wait()?;
+        Ok(parse_name_status(&output))
     }
 
     fn branches(&self) -> BackendResult<Vec<BranchEntry>> {
@@ -387,6 +388,38 @@ impl Backend for Git {
         //Process::spawn("git", &["push", "--delete", remote.trim(), name])?.wait()?;
         Ok(())
     }
+}
+
+// Parse the output of "git log" with the NUL separated template used in `log` and `log_since`.
+fn parse_log(output: &str) -> Vec<LogEntry> {
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let mut splits = line.splitn(6, '\0');
+
+        let graph = splits.next().unwrap_or("").into();
+        let hash = splits.next().unwrap_or("").into();
+        let date = splits.next().unwrap_or("").into();
+        let author = splits.next().unwrap_or("").into();
+        let refs = splits.next().unwrap_or("").into();
+        let message = splits.next().unwrap_or("").into();
+
+        entries.push(LogEntry { graph, hash, date, author, refs, message });
+    }
+    entries
+}
+
+// Parse the "status NUL name NUL ..." output of git with --name-status -z.
+fn parse_name_status(output: &str) -> Vec<RevisionEntry> {
+    let mut entries = Vec::new();
+    let mut splits = output.split('\0');
+    while let (Some(status), Some(name)) = (splits.next(), splits.next()) {
+        let status = status.trim();
+        if status.is_empty() || name.is_empty() {
+            break;
+        }
+        entries.push(RevisionEntry::new(name.into(), parse_file_status(status)));
+    }
+    entries
 }
 
 fn parse_file_status(s: &str) -> FileStatus {

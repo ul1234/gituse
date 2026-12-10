@@ -77,6 +77,96 @@ impl fmt::Display for Color {
     }
 }
 
+/// A rectangle of the screen, in cells. (x, y) is the top left cell, counted from 0.
+#[derive(Clone, Copy, Debug)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+impl Rect {
+    /// Width of the area inside the border.
+    pub fn inner_width(&self) -> usize {
+        (self.w as usize).saturating_sub(2)
+    }
+
+    /// Height of the area inside the border.
+    pub fn inner_height(&self) -> usize {
+        (self.h as usize).saturating_sub(2)
+    }
+}
+
+/// How the body of the screen is split: the files and the commits share the narrow left column
+/// (files on top), the diff takes the wide right column.
+pub struct Layout {
+    pub files: Rect,
+    pub commits: Rect,
+    pub diff: Rect,
+}
+impl Layout {
+    pub fn new(viewport_size: (u16, u16)) -> Self {
+        let (width, height) = viewport_size;
+        let body_y = HEADER_LINE_COUNT as u16;
+        // The last screen row is kept free: writing in its last cell could scroll the screen.
+        let body_h = height.saturating_sub(RESERVED_LINES_COUNT as u16);
+
+        // The left column is about a quarter of the screen, so most of the room is for code.
+        let left_w = (width / 4).max(24).min(width / 2);
+        let right_w = width - left_w;
+        let top_h = body_h / 2;
+        let bottom_h = body_h - top_h;
+
+        Self {
+            files: Rect { x: 0, y: body_y, w: left_w, h: top_h },
+            commits: Rect { x: 0, y: body_y + top_h, w: left_w, h: bottom_h },
+            diff: Rect { x: left_w, y: body_y, w: right_w, h: body_h },
+        }
+    }
+}
+
+/// A piece of text of one color, part of a pane row.
+pub struct Span {
+    pub fg: Color,
+    pub text: String,
+}
+impl Span {
+    pub fn new<S: Into<String>>(fg: Color, text: S) -> Self {
+        Self { fg, text: text.into() }
+    }
+}
+
+/// One row inside a pane. `bg` fills the whole row, also the part after the last span.
+pub struct Line {
+    pub bg: Color,
+    pub spans: Vec<Span>,
+}
+impl Line {
+    pub fn new(bg: Color, spans: Vec<Span>) -> Self {
+        Self { bg, spans }
+    }
+
+    pub fn plain<S: Into<String>>(fg: Color, text: S) -> Self {
+        Self { bg: Color::Black, spans: vec![Span::new(fg, text)] }
+    }
+}
+
+/// Number of terminal cells a character takes: 2 for the wide (CJK, full width) ones.
+pub fn char_width(c: char) -> usize {
+    match c as u32 {
+        0..=0x1F | 0x7F => 0,
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
 pub trait SelectEntryDraw {
     fn draw(&self, drawer: &mut Drawer, hovered: bool, full: bool) -> usize;
 }
@@ -84,12 +174,15 @@ pub trait SelectEntryDraw {
 pub struct Drawer {
     buf: Vec<u8>,
     pub viewport_size: (u16, u16),
+    // true when a pane was drawn: panes are placed with absolute cursor moves, so the cursor is
+    // left wherever the last one ended (see `clear_to_bottom`)
+    pane_drawn: bool,
 }
 
 impl Drawer {
     pub fn new(mut buf: Vec<u8>, viewport_size: (u16, u16)) -> Self {
         buf.clear();
-        Self { buf, viewport_size }
+        Self { buf, viewport_size, pane_drawn: false }
     }
 
     pub fn take_buf(self) -> Vec<u8> {
@@ -97,6 +190,11 @@ impl Drawer {
     }
 
     pub fn clear_to_bottom(&mut self) {
+        // The clear below starts at the cursor. After panes it must start on the free last row,
+        // else it would wipe the panes that are drawn below the cursor.
+        if self.pane_drawn {
+            self.move_to(0, self.viewport_size.1.saturating_sub(1));
+        }
         set_background_color(&mut self.buf, Color::Black);
         clear_to_end(&mut self.buf);
     }
@@ -128,7 +226,7 @@ impl Drawer {
         self.buf.push(b' ');
 
         let version = env!("CARGO_PKG_VERSION");
-        let header_help = format!("[s]status [l]log [b]branches [t]tags [S]stash Ver:{}", version);
+        let header_help = format!("[w]workspace [s]status [l]log [b]branches [t]tags [S]stash Ver:{}", version);
         let mut header_help = header_help.as_bytes();
         let current_mode_len = 3 + 1 + current_mode_name.len() + 1;
         let available_width = self.viewport_size.0.saturating_sub(1) as usize;
@@ -182,6 +280,99 @@ impl Drawer {
     pub fn next_line(&mut self) {
         clear_until_new_line(&mut self.buf);
         move_cursor_to_next_line(&mut self.buf);
+    }
+
+    /// Put the cursor on a cell. x and y are counted from 0.
+    pub fn move_to(&mut self, x: u16, y: u16) {
+        use std::io::Write;
+        write!(self.buf, "\x1b[{};{}H", y as u32 + 1, x as u32 + 1).unwrap();
+    }
+
+    fn set_colors(&mut self, fg: Color, bg: Color) {
+        set_background_color(&mut self.buf, bg);
+        set_foreground_color(&mut self.buf, fg);
+    }
+
+    /// Write `text` in at most `max_width` cells, return the number of cells used.
+    fn push_clipped(&mut self, text: &str, max_width: usize) -> usize {
+        let mut used = 0;
+        let mut utf8_buf = [0; 4];
+        for c in text.chars() {
+            // A tab or other control char would break the cell count, show a space instead.
+            let (c, width) = if c.is_control() { (' ', 1) } else { (c, char_width(c)) };
+            if used + width > max_width {
+                break;
+            }
+            self.buf.extend_from_slice(c.encode_utf8(&mut utf8_buf).as_bytes());
+            used += width;
+        }
+        used
+    }
+
+    /// Draw a bordered pane: the title sits in the top border, `lines` fill the inside from the
+    /// top. Every cell of `rect` is written, so nothing of the previous screen stays visible.
+    /// Each row is placed with an absolute cursor move, the panes can be drawn in any order.
+    pub fn pane(&mut self, rect: Rect, title: &str, focused: bool, lines: &[Line]) {
+        if rect.w < 4 || rect.h < 3 {
+            return;
+        }
+
+        self.pane_drawn = true;
+        let border_color = if focused { Color::DarkGreen } else { Color::DarkGray };
+        let inner_w = rect.inner_width();
+
+        // top border with the title: "+ title ---+"
+        self.move_to(rect.x, rect.y);
+        self.set_colors(border_color, Color::Black);
+        self.str("\u{250c}");
+        let mut used = 0;
+        if inner_w > 2 {
+            self.str(" ");
+            set_foreground_color(&mut self.buf, if focused { Color::White } else { Color::DarkGray });
+            used = 1 + self.push_clipped(title, inner_w - 2);
+            set_foreground_color(&mut self.buf, border_color);
+            self.str(" ");
+            used += 1;
+        }
+        for _ in used..inner_w {
+            self.str("\u{2500}");
+        }
+        self.str("\u{2510}");
+
+        // inside rows
+        for row in 0..rect.inner_height() {
+            self.move_to(rect.x, rect.y + 1 + row as u16);
+            self.set_colors(border_color, Color::Black);
+            self.str("\u{2502}");
+
+            let line = lines.get(row);
+            set_background_color(&mut self.buf, line.map(|l| l.bg).unwrap_or(Color::Black));
+            let mut used = 0;
+            if let Some(line) = line {
+                for span in &line.spans {
+                    if used >= inner_w {
+                        break;
+                    }
+                    set_foreground_color(&mut self.buf, span.fg);
+                    used += self.push_clipped(&span.text, inner_w - used);
+                }
+            }
+            self.buf.extend(std::iter::repeat(b' ').take(inner_w - used));
+
+            self.set_colors(border_color, Color::Black);
+            self.str("\u{2502}");
+        }
+
+        // bottom border
+        self.move_to(rect.x, rect.y + rect.h - 1);
+        self.set_colors(border_color, Color::Black);
+        self.str("\u{2514}");
+        for _ in 0..inner_w {
+            self.str("\u{2500}");
+        }
+        self.str("\u{2518}");
+
+        set_foreground_color(&mut self.buf, Color::White);
     }
 
     pub fn stash_details(&mut self, output: &Output) -> usize {

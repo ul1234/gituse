@@ -10,6 +10,10 @@ pub mod git;
 
 pub type BackendResult<T> = std::result::Result<T, String>;
 
+/// Branch that holds the shared history (tot). The "mine" view of the workspace hides every
+/// commit that is already reachable from it, and the merge commits that brought it in.
+pub const BASE_BRANCH: &str = "origin/lte_cue_system_int";
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum FileStatus {
     Modified,
@@ -27,6 +31,23 @@ pub enum FileStatus {
 impl FileStatus {
     pub const fn max_len() -> usize {
         9
+    }
+
+    /// One character for the status, as in "git status --short".
+    pub fn letter(&self) -> char {
+        match self {
+            Self::Modified => 'M',
+            Self::Added => 'A',
+            Self::Deleted => 'D',
+            Self::Renamed => 'R',
+            Self::Untracked => '?',
+            Self::Copied => 'C',
+            Self::Unmerged => 'U',
+            Self::_Missing => '!',
+            Self::_Ignored => 'I',
+            Self::Clean => ' ',
+            Self::Unknown(_) => '?',
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -140,6 +161,9 @@ pub trait Backend: 'static + Send + Sync {
     fn resolve_taking_theirs(&self, entries: &[RevisionEntry]) -> BackendResult<()>;
 
     fn log(&self, start: usize, len: usize) -> BackendResult<(usize, Vec<LogEntry>)>;
+    /// Same as `log`, but with `base` set only the commits that are in HEAD and not in `base`
+    /// are listed, without merge commits and without the graph.
+    fn log_since(&self, start: usize, len: usize, base: Option<&str>) -> BackendResult<(usize, Vec<LogEntry>)>;
     fn checkout(&self, revision: &str) -> BackendResult<()>;
     fn merge(&self, revision: &str) -> BackendResult<()>;
     fn fetch(&self) -> BackendResult<()>;
@@ -156,6 +180,8 @@ pub trait Backend: 'static + Send + Sync {
     fn stash_drop(&self, id: usize) -> BackendResult<()>;
 
     fn revision_details(&self, revision: &str) -> BackendResult<RevisionInfo>;
+    /// Files changed by one commit (against its first parent for a merge commit).
+    fn changed_files(&self, revision: &str) -> BackendResult<Vec<RevisionEntry>>;
 
     fn branches(&self) -> BackendResult<Vec<BranchEntry>>;
     fn new_branch(&self, name: &str) -> BackendResult<()>;

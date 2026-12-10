@@ -1,6 +1,6 @@
 use std::{fs, io::Write};
 
-const LOG_TO_FILE_ENABLE: bool = false;
+pub const LOG_TO_FILE_ENABLE: bool = false;
 const LOG_FILE_NAME: &str = "test.txt";
 
 pub fn log_init() {

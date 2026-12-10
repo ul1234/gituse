@@ -62,6 +62,7 @@ impl Application {
             }
 
             let target_mode_kind = match key {
+                Key::Char('w') => Some(ModeKind::Workspace),
                 Key::Char('s') => Some(ModeKind::Status),
                 Key::Char('l') => Some(ModeKind::Log),
                 Key::Char('b') => Some(ModeKind::Branches),
