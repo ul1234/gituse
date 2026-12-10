@@ -384,13 +384,29 @@ impl Backend for Git {
         // list. --no-color and --no-ext-diff keep a user config from adding escapes or running
         // another tool.
         match source {
-            DiffSource::Commit(revision) => Process::spawn(
-                "git",
-                &["show", "--first-parent", "--format=", "--no-renames", "--no-color", "--no-ext-diff", revision, "--", path],
-            )?
-            .wait(),
+            DiffSource::Commit(revision) => {
+                let patch = Process::spawn(
+                    "git",
+                    &[
+                        "show",
+                        "--first-parent",
+                        "--format=",
+                        "--no-renames",
+                        "--no-color",
+                        "--no-ext-diff",
+                        revision,
+                        "--",
+                        path,
+                    ],
+                )?
+                .wait()?;
+                Ok(complete_hunk_names(patch, &format!("{}^:{}", revision, path)))
+            }
             DiffSource::Range { from, to, .. } => {
-                Process::spawn("git", &["diff", "--no-renames", "--no-color", "--no-ext-diff", from, to, "--", path])?.wait()
+                let patch =
+                    Process::spawn("git", &["diff", "--no-renames", "--no-color", "--no-ext-diff", from, to, "--", path])?
+                        .wait()?;
+                Ok(complete_hunk_names(patch, &format!("{}:{}", from, path)))
             }
             DiffSource::Worktree { from, .. } => {
                 let base = from.as_deref().unwrap_or("HEAD");
@@ -398,7 +414,7 @@ impl Backend for Git {
                     Process::spawn("git", &["diff", "--no-renames", "--no-color", "--no-ext-diff", base, "--", path])?
                         .wait()?;
                 if !patch.is_empty() {
-                    return Ok(patch);
+                    return Ok(complete_hunk_names(patch, &format!("{}:{}", base, path)));
                 }
                 // no change against the revision: the file is new and not added yet, show all of
                 // it as added
@@ -471,6 +487,66 @@ impl Backend for Git {
     }
 }
 
+// Longest function name git puts after the "@@" of a hunk, in bytes: it cuts the name there.
+const HUNK_NAME_MAX_LEN: usize = 80;
+
+// Give the hunk headers of `patch` the whole function name. Git cuts the name at 80 bytes, which
+// is too short for the signature of a C function with a few arguments. `old_spec` ("rev:path")
+// names the file as it was before the change: the name git found is the beginning of a line of
+// it, above the hunk. Costs a git call only when a name may have been cut.
+fn complete_hunk_names(patch: String, old_spec: &str) -> String {
+    let may_be_cut = patch.lines().filter_map(split_hunk_header).any(|(_, name, _)| name.len() >= HUNK_NAME_MAX_LEN - 8);
+    if !may_be_cut {
+        return patch;
+    }
+
+    match Process::spawn("git", &["cat-file", "blob", old_spec]).and_then(Process::wait) {
+        Ok(old) => complete_hunk_names_from(&patch, &old),
+        Err(_) => patch,
+    }
+}
+
+fn complete_hunk_names_from(patch: &str, old: &str) -> String {
+    let old_lines: Vec<&str> = old.lines().collect();
+
+    let mut out = String::with_capacity(patch.len() + 256);
+    for line in patch.split_inclusive('\n') {
+        match split_hunk_header(line.trim_end_matches(|c| c == '\n' || c == '\r')) {
+            Some((header, name, old_start)) if name.len() >= HUNK_NAME_MAX_LEN - 8 => {
+                // The name comes from the nearest line above the hunk that starts with it. The
+                // hunk starts at line `old_start` (counted from 1), so the lines above are the
+                // ones before the index old_start - 1.
+                let above = &old_lines[..old_start.saturating_sub(1).min(old_lines.len())];
+                match above.iter().rev().find(|l| l.starts_with(name)) {
+                    Some(full) => {
+                        out.push_str(header);
+                        out.push(' ');
+                        out.push_str(full.trim_end());
+                        out.push('\n');
+                    }
+                    None => out.push_str(line),
+                }
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
+// Split a hunk header "@@ -12,5 +14,6 @@ name" into "@@ -12,5 +14,6 @@", "name" and 12. None for
+// any other line or a header without a name.
+fn split_hunk_header(line: &str) -> Option<(&str, &str, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let old_start = rest.split(|c| c == ',' || c == ' ').next()?.parse().ok()?;
+    let end = line[2..].find("@@")? + 4;
+    let name = line[end..].trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some((&line[..end], name, old_start))
+    }
+}
+
 // Start "git log" listing the files touched by the commits of the "mine" list that lie between
 // `from` and `to`: no merges, nothing that `from` or `hide` already has. The names are NUL
 // separated, a file shows once for each commit that touched it.
@@ -531,5 +607,43 @@ fn parse_file_status(s: &str) -> FileStatus {
         Some('U') => FileStatus::Unmerged,
         Some(' ') => FileStatus::Clean,
         _ => FileStatus::Unknown(s.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hunk_header_is_split_in_header_name_and_start() {
+        assert_eq!(split_hunk_header("@@ -12,5 +14,6 @@ void f(int a)"), Some(("@@ -12,5 +14,6 @@", "void f(int a)", 12)));
+        assert_eq!(split_hunk_header("@@ -7 +7 @@ x"), Some(("@@ -7 +7 @@", "x", 7)));
+        assert_eq!(split_hunk_header("@@ -12,5 +14,6 @@"), None);
+        assert_eq!(split_hunk_header("+@@ -1 +1 @@ x"), None);
+    }
+
+    #[test]
+    fn cut_function_name_is_completed_from_the_old_file() {
+        let full = format!("static void f({})", "int a, ".repeat(20));
+        let cut: String = full.chars().take(HUNK_NAME_MAX_LEN).collect();
+        let mut old = vec![full.clone(), "{".to_owned()];
+        old.extend((0..30).map(|i| format!("    int x{};", i)));
+        let old = old.join("\n");
+
+        // the hunk starts at line 20; another function name that only looks alike is nearer, but
+        // is not the beginning of the same text
+        let patch = format!("@@ -20,3 +20,3 @@ {}\n a\n-b\n+c\n", cut);
+        let done = complete_hunk_names_from(&patch, &old);
+        assert_eq!(done, format!("@@ -20,3 +20,3 @@ {}\n a\n-b\n+c\n", full.trim_end()));
+
+        // no line above matches: the patch stays as it is
+        let done = complete_hunk_names_from(&patch, "other\nlines\n");
+        assert_eq!(done, patch);
+    }
+
+    #[test]
+    fn short_names_cost_no_git_call() {
+        let patch = "@@ -1,2 +1,2 @@ void f()\n a\n".to_owned();
+        assert_eq!(complete_hunk_names(patch.clone(), "HEAD:none"), patch);
     }
 }
