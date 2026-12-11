@@ -62,6 +62,9 @@ pub enum Color {
     // dim backgrounds for rows that were added or removed, readable under white text
     DeepGreen,
     DeepRed,
+    // the same, stronger: the words that were edited in a line that was added or removed
+    StrongGreen,
+    StrongRed,
 }
 impl Color {
     fn code(&self) -> &str {
@@ -76,6 +79,8 @@ impl Color {
             Self::White => "15",
             Self::DeepGreen => "22",
             Self::DeepRed => "52",
+            Self::StrongGreen => "28",
+            Self::StrongRed => "88",
         }
     }
 }

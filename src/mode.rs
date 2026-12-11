@@ -15,6 +15,7 @@ pub mod stash;
 pub mod stash_details;
 pub mod status;
 pub mod tags;
+pub mod word_diff;
 pub mod workspace;
 
 pub enum ModeResponse {

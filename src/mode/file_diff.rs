@@ -1,6 +1,9 @@
-use std::sync::OnceLock;
+use std::{ops::Range, sync::OnceLock};
 
-use crate::ui::{char_width, shown_char, text_width, Color, Line, Span};
+use crate::{
+    mode::word_diff::pair_lines,
+    ui::{char_width, shown_char, text_width, Color, Line, Span},
+};
 
 // Longest diff that is kept. A generated or minified file can have a diff of millions of lines,
 // the pane needs only the top of it and the rest would just eat memory.
@@ -39,6 +42,15 @@ impl DiffKind {
             _ => None,
         }
     }
+
+    /// Background of the words that were edited in a line that was added or removed.
+    pub fn emphasis_bg(&self) -> Option<Color> {
+        match self {
+            Self::Added => Some(Color::StrongGreen),
+            Self::Removed => Some(Color::StrongRed),
+            _ => None,
+        }
+    }
 }
 
 /// One row of the diff of a file. `text` is ready to draw: tabs are expanded, no line end, and
@@ -47,6 +59,16 @@ impl DiffKind {
 pub struct DiffLine {
     pub kind: DiffKind,
     pub text: String,
+    // the parts of `text` (byte ranges) that were edited, for a line that has a partner
+    pub marks: Vec<Range<usize>>,
+    // the row of the diff that has the line this one is an edit of: a removed line and an added
+    // line that are alike, with some words changed
+    pub partner: Option<usize>,
+}
+impl DiffLine {
+    fn new(kind: DiffKind, text: String) -> Self {
+        Self { kind, text, marks: Vec::new(), partner: None }
+    }
 }
 
 /// One side of a row of the side by side view.
@@ -57,6 +79,8 @@ pub struct SplitCell {
     pub kind: DiffKind,
     // the code, without the +/- of the unified view
     pub text: String,
+    // the edited parts of `text`, see `DiffLine`
+    pub marks: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -142,7 +166,8 @@ impl Patch {
         let query = lowered(query);
         let mut lines = Vec::new();
         for line in self.unified.iter().skip(scroll).take(height) {
-            let spans = code_spans(&scrolled_text(line.kind, &line.text, hscroll), line.kind.color(), None, &query);
+            let (text, marks) = scrolled_text(line.kind, &line.text, &line.marks, hscroll);
+            let spans = code_spans(&text, line.kind.color(), None, line.kind.emphasis_bg(), &marks, &query);
             lines.push(Line::new(line.kind.row_bg().unwrap_or(Color::Black), spans));
         }
         lines
@@ -160,7 +185,8 @@ impl Patch {
         for row in view.rows.iter().skip(scroll).take(height) {
             let line = match row {
                 SplitRow::Full(kind, text) => {
-                    Line::new(Color::Black, code_spans(&scrolled_text(*kind, text, hscroll), kind.color(), None, &query))
+                    let (text, _) = scrolled_text(*kind, text, &[], hscroll);
+                    Line::new(Color::Black, code_spans(&text, kind.color(), None, None, &[], &query))
                 }
                 SplitRow::Pair(old, new) => {
                     let mut spans = view.cell_spans(old, left_w, hscroll, &query);
@@ -213,9 +239,10 @@ impl SplitView {
             Some(cell) => {
                 let bg = cell.kind.row_bg();
                 let number = fit(&format!("{:>w$} ", cell.no, w = self.number_width), width.min(gutter));
-                let code = fit(&skip_cells(&cell.text, hscroll), width.saturating_sub(gutter));
+                let (code, marks) = skip_cells_marked(&cell.text, hscroll, &cell.marks);
+                let code = fit(&code, width.saturating_sub(gutter));
                 let mut spans = vec![Span::with_bg(Color::DarkGray, bg, number)];
-                spans.extend(code_spans(&code, cell.kind.color(), bg, query));
+                spans.extend(code_spans(&code, cell.kind.color(), bg, cell.kind.emphasis_bg(), &marks, query));
                 spans
             }
             None => vec![Span::new(Color::White, fit("", width))],
@@ -240,44 +267,70 @@ fn has(text: &str, query: &[char]) -> bool {
     lowered(text).windows(query.len()).any(|window| window == query)
 }
 
-// The text of a row after the code was scrolled `hscroll` cells to the left. A hunk header moves
-// with the code, a note stays where it is.
-fn scrolled_text(kind: DiffKind, text: &str, hscroll: usize) -> String {
+// The text of a row after the code was scrolled `hscroll` cells to the left, with its marks moved
+// along. A hunk header moves with the code, a note stays where it is.
+fn scrolled_text(kind: DiffKind, text: &str, marks: &[Range<usize>], hscroll: usize) -> (String, Vec<Range<usize>>) {
     if kind == DiffKind::Note {
-        text.to_owned()
+        (text.to_owned(), Vec::new())
     } else {
-        skip_cells(text, hscroll)
+        skip_cells_marked(text, hscroll, marks)
     }
 }
 
-// `text` as spans of color `fg` on `bg`; the parts that match the lowercased `query` have the
-// color of the search. No match, or no query, makes one span.
-fn code_spans(text: &str, fg: Color, bg: Option<Color>, query: &[char]) -> Vec<Span> {
-    // no search is the usual case, and it needs no look at the chars
-    if query.is_empty() {
+// `text` as spans of color `fg` on `bg`. The edited parts (`marks`, byte ranges of `text`) are on
+// the `emphasis` color, when there is one. The parts that match the lowercased `query` have the
+// color of the search, which wins over the other. Nothing to show makes one span.
+fn code_spans(
+    text: &str,
+    fg: Color,
+    bg: Option<Color>,
+    emphasis: Option<Color>,
+    marks: &[Range<usize>],
+    query: &[char],
+) -> Vec<Span> {
+    let marks = if emphasis.is_some() { marks } else { &[] };
+    // no edit and no search is the usual case, and it needs no look at the chars
+    if marks.is_empty() && query.is_empty() {
         return vec![Span::with_bg(fg, bg, text)];
     }
 
-    let chars: Vec<char> = text.chars().collect();
-    let lower = lowered(text);
-    let piece = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
-
-    let mut spans = Vec::new();
-    let (mut done, mut at) = (0, 0);
-    while at + query.len() <= lower.len() {
-        if lower[at..at + query.len()] == *query {
-            if done < at {
-                spans.push(Span::with_bg(fg, bg, piece(done, at)));
-            }
-            spans.push(Span::with_bg(Color::Black, Some(MATCH_BG), piece(at, at + query.len())));
-            at += query.len();
-            done = at;
-        } else {
-            at += 1;
+    // how each char is shown: 0 as the row is, 1 edited, 2 found by the search
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut style = vec![0u8; chars.len()];
+    for (k, (byte, _)) in chars.iter().enumerate() {
+        if marks.iter().any(|mark| mark.contains(byte)) {
+            style[k] = 1;
         }
     }
-    if done < chars.len() || spans.is_empty() {
-        spans.push(Span::with_bg(fg, bg, piece(done, chars.len())));
+    if !query.is_empty() {
+        let lower = lowered(text);
+        let mut at = 0;
+        while at + query.len() <= lower.len() {
+            if lower[at..at + query.len()] == *query {
+                style[at..at + query.len()].fill(2);
+                at += query.len();
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    // one span for each run of chars that are shown the same way
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let end = start + style[start..].iter().take_while(|&&same| same == style[start]).count();
+        let (from, to) = (chars[start].0, chars.get(end).map_or(text.len(), |next| next.0));
+        let (run_fg, run_bg) = match style[start] {
+            0 => (fg, bg),
+            1 => (fg, emphasis),
+            _ => (Color::Black, Some(MATCH_BG)),
+        };
+        spans.push(Span::with_bg(run_fg, run_bg, &text[from..to]));
+        start = end;
+    }
+    if spans.is_empty() {
+        spans.push(Span::with_bg(fg, bg, ""));
     }
     spans
 }
@@ -289,9 +342,9 @@ fn side_widths(width: usize) -> (usize, usize) {
     (left, width.saturating_sub(1) - left)
 }
 
-// `text` without its first `cells` cells. A wide char cut in the middle is replaced by a space,
-// so the rest keeps its place.
-fn skip_cells(text: &str, cells: usize) -> String {
+// `text` without its first `cells` cells, with the byte ranges `marks` of it moved along. A wide
+// char cut in the middle is replaced by a space, so the rest keeps its place.
+fn skip_cells_marked(text: &str, cells: usize, marks: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
     let mut skipped = 0;
     let mut chars = text.chars();
     while skipped < cells {
@@ -300,9 +353,16 @@ fn skip_cells(text: &str, cells: usize) -> String {
             None => break,
         }
     }
-    let mut out = " ".repeat(skipped.saturating_sub(cells));
+    let pad = skipped.saturating_sub(cells);
+    let dropped = text.len() - chars.as_str().len();
+
+    let mut out = " ".repeat(pad);
     out.push_str(chars.as_str());
-    out
+    let marks = marks
+        .iter()
+        .filter(|mark| mark.end > dropped)
+        .map(|mark| (mark.start.max(dropped) - dropped + pad)..(mark.end - dropped + pad));
+    (out, marks.collect())
 }
 
 // Clip `text` to `width` cells, or pad it with spaces up to that. A control char counts as one
@@ -322,14 +382,41 @@ fn fit(text: &str, width: usize) -> String {
     out
 }
 
-// Pair the removed and the added lines of the unified rows. A run of removed lines followed by a
-// run of added ones is a change: the first of one sits against the first of the other.
+// Set the removed and the added lines of the unified rows against each other. The lines that are
+// an edit of one another (see `mark_edits`) share a row; between two such pairs the lines that
+// have no partner are set against each other in order.
 fn build_split(lines: &[DiffLine]) -> Vec<SplitRow> {
     fn cell(no: u32, line: &DiffLine) -> SplitCell {
-        SplitCell { no, kind: line.kind, text: line.text.clone() }
+        SplitCell { no, kind: line.kind, text: line.text.clone(), marks: line.marks.clone() }
     }
 
-    fn flush(rows: &mut Vec<SplitRow>, removed: &mut Vec<SplitCell>, added: &mut Vec<SplitCell>) {
+    // the cells of a change are kept with the row of the unified view they come from
+    type Cells = Vec<(usize, SplitCell)>;
+
+    fn flush(rows: &mut Vec<SplitRow>, lines: &[DiffLine], removed: &mut Cells, added: &mut Cells) {
+        let mut added = added.drain(..).peekable();
+        let (mut loose_removed, mut loose_added) = (Vec::new(), Vec::new());
+        for (at, old) in removed.drain(..) {
+            match lines[at].partner {
+                Some(partner) => {
+                    // the added lines before the partner have none themselves
+                    while let Some((_, new)) = added.next_if(|(added_at, _)| *added_at < partner) {
+                        loose_added.push(new);
+                    }
+                    set_against(rows, &mut loose_removed, &mut loose_added);
+                    if let Some((_, new)) = added.next() {
+                        rows.push(SplitRow::Pair(Some(old), Some(new)));
+                    }
+                }
+                None => loose_removed.push(old),
+            }
+        }
+        loose_added.extend(added.map(|(_, new)| new));
+        set_against(rows, &mut loose_removed, &mut loose_added);
+    }
+
+    // the first removed line sits against the first added one, and so on
+    fn set_against(rows: &mut Vec<SplitRow>, removed: &mut Vec<SplitCell>, added: &mut Vec<SplitCell>) {
         let mut removed = removed.drain(..);
         let mut added = added.drain(..);
         loop {
@@ -343,18 +430,18 @@ fn build_split(lines: &[DiffLine]) -> Vec<SplitRow> {
     let mut rows = Vec::new();
     let (mut removed, mut added) = (Vec::new(), Vec::new());
     let (mut old_no, mut new_no) = (1, 1);
-    for line in lines {
+    for (at, line) in lines.iter().enumerate() {
         match line.kind {
             DiffKind::Removed => {
-                removed.push(cell(old_no, line));
+                removed.push((at, cell(old_no, line)));
                 old_no += 1;
             }
             DiffKind::Added => {
-                added.push(cell(new_no, line));
+                added.push((at, cell(new_no, line)));
                 new_no += 1;
             }
             kind => {
-                flush(&mut rows, &mut removed, &mut added);
+                flush(&mut rows, lines, &mut removed, &mut added);
                 match kind {
                     DiffKind::Context => {
                         rows.push(SplitRow::Pair(Some(cell(old_no, line)), Some(cell(new_no, line))));
@@ -370,8 +457,38 @@ fn build_split(lines: &[DiffLine]) -> Vec<SplitRow> {
             }
         }
     }
-    flush(&mut rows, &mut removed, &mut added);
+    flush(&mut rows, lines, &mut removed, &mut added);
     rows
+}
+
+// Find the lines of the diff that are an edit of one another, to show the words that were
+// changed. A run of removed lines followed by a run of added lines is a change: the lines of it
+// that are alike get each other as partner and the changed parts as marks.
+fn mark_edits(lines: &mut [DiffLine]) {
+    let mut at = 0;
+    while at < lines.len() {
+        let removed_end = at + lines[at..].iter().take_while(|line| line.kind == DiffKind::Removed).count();
+        let added_end = removed_end + lines[removed_end..].iter().take_while(|line| line.kind == DiffKind::Added).count();
+
+        if removed_end > at && added_end > removed_end {
+            let paired = {
+                let minus: Vec<&str> = lines[at..removed_end].iter().map(|line| line.text.as_str()).collect();
+                let plus: Vec<&str> = lines[removed_end..added_end].iter().map(|line| line.text.as_str()).collect();
+                pair_lines(&minus, &plus)
+            };
+            for (minus, plus) in paired.pairs {
+                lines[at + minus].partner = Some(removed_end + plus);
+                lines[removed_end + plus].partner = Some(at + minus);
+            }
+            for (line, marks) in lines[at..removed_end].iter_mut().zip(paired.minus_marks) {
+                line.marks = marks;
+            }
+            for (line, marks) in lines[removed_end..added_end].iter_mut().zip(paired.plus_marks) {
+                line.marks = marks;
+            }
+        }
+        at = added_end.max(at + 1);
+    }
 }
 
 // First line numbers of a hunk header "@@ -12,5 +14,6 @@": (old, new).
@@ -416,13 +533,14 @@ pub fn parse_diff(text: &str) -> Patch {
             DiffKind::Added | DiffKind::Removed | DiffKind::Context => expand_tabs(line.get(1..).unwrap_or("")),
             _ => line.to_owned(),
         };
-        lines.push(DiffLine { kind, text });
+        lines.push(DiffLine::new(kind, text));
 
         if lines.len() >= MAX_LINES {
-            lines.push(DiffLine { kind: DiffKind::Note, text: "... diff too long, the rest is not shown".to_owned() });
+            lines.push(DiffLine::new(DiffKind::Note, "... diff too long, the rest is not shown".to_owned()));
             break;
         }
     }
+    mark_edits(&mut lines);
     Patch::new(lines)
 }
 
@@ -501,10 +619,10 @@ mod tests {
 
     #[test]
     fn code_scrolls_to_the_left() {
-        assert_eq!(skip_cells("abcdef", 2), "cdef");
-        assert_eq!(skip_cells("ab", 5), "");
+        assert_eq!(skip_cells_marked("abcdef", 2, &[]).0, "cdef");
+        assert_eq!(skip_cells_marked("ab", 5, &[]).0, "");
         // the wide char is cut in half: its second cell becomes a space
-        assert_eq!(skip_cells("\u{4e2d}x", 1), " x");
+        assert_eq!(skip_cells_marked("\u{4e2d}x", 1, &[]).0, " x");
 
         let patch = parse_diff("@@ -1 +1 @@\n+abcdef\n");
         let row = |line: &Line| line.spans.iter().map(|s| s.text.as_str()).collect::<String>();
@@ -576,6 +694,39 @@ mod tests {
         assert_eq!(marked, ["Foo", "foo"]);
         let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(text, "a Foo b foo");
+    }
+
+    #[test]
+    fn edited_words_are_on_a_stronger_background() {
+        let patch = parse_diff("@@ -1 +1 @@\n-int a = get_total(x);\n+int a = get_sum(x);\n");
+        let unified = patch.unified_lines(0, 10, 0, "");
+        let strong = |line: &Line, color: Color| -> Vec<String> {
+            line.spans.iter().filter(|s| s.bg == Some(color)).map(|s| s.text.clone()).collect()
+        };
+        assert_eq!(strong(&unified[1], Color::StrongRed), ["get_total"]);
+        assert_eq!(strong(&unified[2], Color::StrongGreen), ["get_sum"]);
+
+        // moved along with the code when it is scrolled sideways
+        let unified = patch.unified_lines(0, 10, 4, "");
+        assert_eq!(strong(&unified[1], Color::StrongRed), ["get_total"]);
+        let unified = patch.unified_lines(0, 10, 12, "");
+        assert_eq!(strong(&unified[1], Color::StrongRed), ["total"]);
+    }
+
+    #[test]
+    fn lines_that_are_an_edit_share_a_row() {
+        let text = "@@ -1,2 +1,3 @@\n-first line here\n-second line here\n+first line there\n+a brand new unrelated statement\n+second line there\n";
+        let patch = parse_diff(text);
+        let rows = &patch.split_view().rows;
+        let pair = |i: usize| match &rows[i] {
+            SplitRow::Pair(old, new) => (old.as_ref().map(|c| c.text.clone()), new.as_ref().map(|c| c.text.clone())),
+            SplitRow::Full(..) => panic!("full row"),
+        };
+        assert_eq!(rows.len(), 4);
+        assert_eq!(pair(1), (Some("first line here".to_owned()), Some("first line there".to_owned())));
+        // the new line between the two pairs has nothing against it
+        assert_eq!(pair(2), (None, Some("a brand new unrelated statement".to_owned())));
+        assert_eq!(pair(3), (Some("second line here".to_owned()), Some("second line there".to_owned())));
     }
 
     #[test]
