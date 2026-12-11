@@ -45,9 +45,6 @@ const HSCROLL_STEP: usize = 8;
 const DETAIL_ROWS: usize = 5;
 const MIN_LIST_ROWS: usize = 5;
 
-// Characters of the hash shown in the list, the strip has all of it.
-const SHORT_HASH_LEN: usize = 7;
-
 // A diff is identified by what is compared and the path of the file.
 type DiffKey = (DiffSource, String);
 type FileDiff = BackendResult<Arc<Patch>>;
@@ -748,11 +745,14 @@ impl Mode {
             if self.marked.as_deref() == Some(entry.hash.as_str()) {
                 spans.push(Span::new(color(Color::DarkGreen), "[base] "));
             }
+            // the hash is in the strip below the list; the mine list has no graph from git, it
+            // is one commit per row, so a star marks the row as git does
             if !entry.graph.is_empty() {
                 spans.push(Span::new(color(Color::White), format!("{} ", entry.graph)));
+            } else {
+                let mark = if entry.is_worktree() { "~ " } else { "* " };
+                spans.push(Span::new(color(Color::DarkYellow), mark));
             }
-            let short_hash: String = entry.hash.chars().take(SHORT_HASH_LEN).collect();
-            spans.push(Span::new(color(Color::DarkYellow), format!("{} ", short_hash)));
             if !entry.refs.is_empty() {
                 spans.push(Span::new(color(Color::DarkRed), format!("({}) ", short_refs(&entry.refs))));
             }
