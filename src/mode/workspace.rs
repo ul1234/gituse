@@ -592,7 +592,9 @@ impl Mode {
             }
             Focus::Commits => {
                 let base = self.marked.as_ref().map(|marked| format!(" base:{}", marked)).unwrap_or_default();
-                format!("Commits [{}]{}", if self.show_all { "all" } else { "mine" }, base)
+                // the hint comes last, it is the first thing to lose when the title is cut
+                let (shown, other) = if self.show_all { ("all", "mine") } else { ("mine", "all") };
+                format!("Commits [{}]{} (o: {})", shown, base, other)
             }
             Focus::Diff => self.diff_title(),
         }
