@@ -27,6 +27,8 @@ pub enum DiffKind {
     Hunk,
     // anything else: "\ No newline at end of file", "Binary files differ", ...
     Note,
+    // a line across the pane, put in front of each hunk but the first to set it apart
+    Rule,
 }
 impl DiffKind {
     pub fn color(&self) -> Color {
@@ -34,6 +36,7 @@ impl DiffKind {
             Self::Added | Self::Removed | Self::Context => Color::White,
             Self::Hunk => Color::White,
             Self::Note => Color::DarkGray,
+            Self::Rule => Color::Rule,
         }
     }
 
@@ -176,7 +179,7 @@ impl Patch {
                     // what git tells of the place is code, a function name or the like
                     line.decor.tokens = Highlighter::default().line(&line.text);
                 }
-                DiffKind::Note => (),
+                DiffKind::Note | DiffKind::Rule => (),
                 kind => {
                     if at_hunk_start {
                         at_hunk_start = false;
@@ -223,7 +226,7 @@ impl Patch {
     // Cells of the line numbers in front of a row of the unified view, and of a hunk header in
     // both views: the number in the old file, a space, the number in the new file, a space.
     fn numbers_width(&self) -> usize {
-        numbers_width_of(self.number_width)
+        2 * self.number_width + 2
     }
 
     /// Number of rows of the unified or of the side by side view.
@@ -241,6 +244,10 @@ impl Patch {
         let query = lowered(query);
         let mut lines = Vec::new();
         for line in self.unified.iter().skip(scroll).take(height) {
+            if line.kind == DiffKind::Rule {
+                lines.push(rule_line(width));
+                continue;
+            }
             let (text, decor) = scrolled_text(line.kind, &line.text, &line.decor, hscroll);
             let mut spans = Vec::new();
             // a note has no line number, it starts at the left edge
@@ -248,9 +255,6 @@ impl Patch {
                 spans.push(Span::new(Color::DarkGray, numbers_text(line.old_no, line.new_no, self.number_width)));
             }
             spans.extend(code_spans(&text, line.kind.color(), None, line.kind.emphasis_bg(), &decor, &query));
-            if line.kind == DiffKind::Hunk {
-                spans.extend(rule_after(self.numbers_width() + text_width(&text), width));
-            }
             lines.push(Line::new(line.kind.row_bg().unwrap_or(Color::Black), spans));
         }
         lines
@@ -267,6 +271,7 @@ impl Patch {
         let mut lines = Vec::new();
         for row in view.rows.iter().skip(scroll).take(height) {
             let line = match row {
+                SplitRow::Full(DiffKind::Rule, ..) => rule_line(width),
                 SplitRow::Full(kind, text, decor, (old_no, new_no)) => {
                     let (text, decor) = scrolled_text(*kind, text, decor, hscroll);
                     let mut spans = Vec::new();
@@ -274,9 +279,6 @@ impl Patch {
                         spans.push(Span::new(Color::DarkGray, numbers_text(*old_no, *new_no, view.number_width)));
                     }
                     spans.extend(code_spans(&text, kind.color(), None, None, &decor, &query));
-                    if *kind == DiffKind::Hunk {
-                        spans.extend(rule_after(numbers_width_of(view.number_width) + text_width(&text), width));
-                    }
                     Line::new(kind.row_bg().unwrap_or(Color::Black), spans)
                 }
                 SplitRow::Pair(old, new) => {
@@ -378,16 +380,9 @@ fn has(text: &str, query: &[char]) -> bool {
     lowered(text).windows(query.len()).any(|window| window == query)
 }
 
-// Cells of the two line numbers of `digits` digits and the spaces after them.
-fn numbers_width_of(digits: usize) -> usize {
-    2 * digits + 2
-}
-
-// The rest of a hunk header row after `used` cells: a gap and a double line to the right edge of a pane
-// `width` cells wide, so that the hunks stand apart from one another.
-fn rule_after(used: usize, width: usize) -> Option<Span> {
-    let rule = width.checked_sub(used + 1).filter(|&cells| cells > 0)?;
-    Some(Span::new(Color::Rule, format!(" {}", "\u{2550}".repeat(rule))))
+// A row that is a line across a pane `width` cells wide.
+fn rule_line(width: usize) -> Line {
+    Line::plain(Color::Rule, "\u{2500}".repeat(width))
 }
 
 // The line numbers in front of a row, each `width` digits wide and blank when it is 0.
@@ -657,7 +652,7 @@ pub fn parse_diff(text: &str) -> Patch {
             // the first char is the +, - or space, it is not code
             DiffKind::Added | DiffKind::Removed | DiffKind::Context => expand_tabs(line.get(1..).unwrap_or("")),
             DiffKind::Hunk => hunk_fragment(line).to_owned(),
-            DiffKind::Note => line.to_owned(),
+            DiffKind::Note | DiffKind::Rule => line.to_owned(),
         };
         let mut row = DiffLine::new(kind, text);
         match kind {
@@ -679,7 +674,11 @@ pub fn parse_diff(text: &str) -> Patch {
                 row.new_no = new_no;
                 new_no += 1;
             }
-            DiffKind::Note => (),
+            DiffKind::Note | DiffKind::Rule => (),
+        }
+        // the hunks are set apart by a line in front of each, but the first
+        if kind == DiffKind::Hunk && !lines.is_empty() {
+            lines.push(DiffLine::new(DiffKind::Rule, String::new()));
         }
         lines.push(row);
 
@@ -777,10 +776,7 @@ mod tests {
         // the numbers (none in the old file, 1 in the new one) stay where they are
         assert_eq!(row(&patch.unified_lines(0, 5, 80, 2, "")[1]), "  1 cdef");
         // the name of the function in the header moves with the code
-        assert_eq!(
-            row(&patch.unified_lines(0, 5, 30, 2, "")[0]),
-            "1 1  name_of_a_function() \u{2550}\u{2550}\u{2550}\u{2550}"
-        );
+        assert_eq!(row(&patch.unified_lines(0, 5, 30, 2, "")[0]), "1 1  name_of_a_function()");
         let split = patch.split_lines(0, 5, 21, 2, "");
         assert!(split[1].spans.iter().any(|s| s.text.starts_with("cdef")));
         // the longest code is 6 cells, and the 4 cells of the numbers are no room for it; the
@@ -887,11 +883,12 @@ mod tests {
     #[test]
     fn hunks_are_found_in_both_views() {
         let patch = parse_diff("@@ -1 +1 @@\n a\n@@ -9 +9 @@\n b\n@@ -20 +20 @@\n c\n");
+        // the rows: hunk, a, line, hunk, b, line, hunk, c
         for split in [false, true] {
-            assert_eq!(patch.find_hunk(split, 1, true), Some(2));
-            assert_eq!(patch.find_hunk(split, 3, true), Some(4));
-            assert_eq!(patch.find_hunk(split, 5, true), None);
-            assert_eq!(patch.find_hunk(split, 3, false), Some(2));
+            assert_eq!(patch.find_hunk(split, 1, true), Some(3));
+            assert_eq!(patch.find_hunk(split, 4, true), Some(6));
+            assert_eq!(patch.find_hunk(split, 7, true), None);
+            assert_eq!(patch.find_hunk(split, 4, false), Some(3));
             assert_eq!(patch.find_hunk(split, 1, false), Some(0));
         }
     }
@@ -901,11 +898,8 @@ mod tests {
         let patch = parse_diff("@@ -8,3 +10,3 @@\n a\n-b\n+c\n d\n");
         let row = |line: &Line| line.spans.iter().map(|s| s.text.as_str()).collect::<String>();
         let rows: Vec<String> = patch.unified_lines(0, 10, 80, 0, "").iter().map(row).collect();
-        // the header has the numbers of the first line, and a line to the edge of the pane that
-        // sets the hunk apart from the one before it
-        assert!(rows[0].starts_with(" 8 10  \u{2550}"));
-        assert_eq!(rows[0].chars().count(), 80);
-        assert_eq!(rows[1..], [" 8 10 a", " 9    b", "   11 c", "10 12 d"]);
+        // the header has the numbers of the first line
+        assert_eq!(rows, [" 8 10 ", " 8 10 a", " 9    b", "   11 c", "10 12 d"]);
         // the split view has the same numbers, one on each side
         let SplitRow::Pair(Some(old), Some(new)) = &patch.split_view().rows[3] else { panic!("not a pair") };
         assert_eq!((old.no, new.no), (10, 12));
@@ -962,13 +956,25 @@ mod tests {
         assert_eq!(patch.unified[1].new_no, 69);
         let rows = patch.unified_lines(0, 5, 80, 0, "");
         assert_eq!(rows[0].bg, Color::Band);
-        // the split view has the line too, and the row fills the pane
-        let split = patch.split_lines(0, 5, 40, 0, "");
-        let cells: usize = split[0].spans.iter().map(|s| text_width(&s.text)).sum();
-        assert_eq!(cells, 40);
         // the numbers of the first line are in front of it, as in the rows
         assert_eq!(rows[0].spans[0].text, "64 69 ");
-        assert_eq!(rows[2].spans[0].text, "80 85 ");
+        assert_eq!(rows[3].spans[0].text, "80 85 ");
+    }
+
+    #[test]
+    fn a_line_is_put_in_front_of_each_hunk_but_the_first() {
+        let patch = parse_diff("@@ -1 +1 @@\n a\n@@ -9 +9 @@\n b\n");
+        let kinds: Vec<_> = patch.unified.iter().map(|l| l.kind).collect();
+        assert_eq!(kinds, [DiffKind::Hunk, DiffKind::Context, DiffKind::Rule, DiffKind::Hunk, DiffKind::Context]);
+
+        // the line goes across the pane, in both views
+        let line = "\u{2500}".repeat(30);
+        for rows in [patch.unified_lines(0, 5, 30, 0, ""), patch.split_lines(0, 5, 30, 0, "")] {
+            assert_eq!(rows[2].spans.len(), 1);
+            assert_eq!(rows[2].spans[0].text, line);
+            assert_eq!(rows[2].spans[0].fg, Color::Rule);
+        }
+        assert!(matches!(patch.split_view().rows[2], SplitRow::Full(DiffKind::Rule, ..)));
     }
 
     #[test]
