@@ -454,10 +454,34 @@ impl Mode {
         ModeStatus { pending_input: false }
     }
 
+    // The keys that move the cursor visit the files only: when one lands on a folder row, go on to
+    // the nearest file in the direction it moved. The cursor never moves against that direction,
+    // so it stays at `before` when no file is left that way. A folder can still get the cursor
+    // with the mouse, to open or close it.
+    fn skip_folders(&mut self, before: usize, available_height: usize) {
+        let is_file = |row: &TreeRow| matches!(row.kind, TreeRowKind::File { .. });
+        let cursor = self.file_select.cursor;
+        if cursor == before || self.tree_rows.get(cursor).map_or(true, is_file) {
+            return;
+        }
+
+        let rows = &self.tree_rows;
+        let ahead = (cursor..rows.len()).find(|&i| is_file(&rows[i]));
+        let behind = (0..cursor).rev().find(|&i| is_file(&rows[i]));
+        self.file_select.cursor = if cursor > before {
+            ahead.or(behind).map_or(before, |i| i.max(before))
+        } else {
+            behind.or(ahead).map_or(before, |i| i.min(before))
+        };
+        self.file_select.show_cursor(available_height);
+    }
+
     fn on_key_files(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
         let available_height = Layout::new(ctx.viewport_size).files.inner_height();
         // the toggle actions of the select menu (space, a) are not used here
+        let before = self.file_select.cursor;
         self.file_select.on_key(self.tree_rows.len(), available_height, key);
+        self.skip_folders(before, available_height);
 
         let kind = self.tree_rows.get(self.file_select.cursor).map(|row| row.kind.clone());
         match (key, kind) {
