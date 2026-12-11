@@ -1392,18 +1392,19 @@ impl ModeTrait for Mode {
 
         match self.focus {
             Focus::Commits => {
-                let left_help = "[m]mark base [c]checkout [enter]details [y]copy hash [B]open PR [f]fetch [p]pull [P]push [g]gerrit [r]reset [R]reset to remote [M]merge";
-                let right_help = "[tab/shift+tab]switch pane [o]mine/all [arrows]move [ctrl+f]filter";
+                let left_help =
+                    "[m]mark [c]checkout [enter]details [y]copy [B]PR [f]fetch [p]pull [P]push [g]gerrit [r/R]reset [M]merge";
+                let right_help = "[tab]pane [o]mine/all [ctrl+f]filter";
                 (name, left_help, right_help)
             }
             Focus::Files => {
-                let left_help = "[enter]open folder/read diff [right]open folder [left]close folder [e]open in zed [y]copy path [b]blame [B]open PR [/]search diff [v]split/unified";
-                let right_help = "[tab/shift+tab]switch pane [arrows]move";
+                let left_help = "[enter]read diff [left/right]close/open folder [/]search [v]split/unified";
+                let right_help = "[e]zed [y]copy [b]blame [B]PR [tab]pane";
                 (name, left_help, right_help)
             }
             Focus::Diff => {
-                let left_help = "[up/down]scroll [left/right]sideways [pgup/pgdn]page [home/end]top/bottom [/]search [n/N]next/prev match []/[]hunk [}/{]file [e]open in zed [y]copy path:line [b]blame [B]open PR [v]split/unified";
-                let right_help = "[esc]clear search [double click]open in zed [tab]switch";
+                let left_help = "[arrows]scroll [/]search [n/N]match []/[]hunk [}/{]file [v]split/unified";
+                let right_help = "[e/dbl-click]zed [y]copy [b]blame [B]PR [esc]clear [tab]pane";
                 (name, left_help, right_help)
             }
         }
