@@ -37,12 +37,12 @@ pub fn move_cursor_to_next_line(buf: &mut Vec<u8>) {
 }
 
 pub fn set_background_color(buf: &mut Vec<u8>, color: Color) {
-    buf.extend_from_slice(b"\x1b[48;5;");
+    buf.extend_from_slice(b"\x1b[48;");
     buf.extend_from_slice(color.code().as_bytes());
     buf.push(b'm');
 }
 
-static BEGIN_FOREGROUND_COLOR_CODE: &str = "\x1b[38;5;";
+static BEGIN_FOREGROUND_COLOR_CODE: &str = "\x1b[38;";
 pub fn set_foreground_color(buf: &mut Vec<u8>, color: Color) {
     buf.extend_from_slice(BEGIN_FOREGROUND_COLOR_CODE.as_bytes());
     buf.extend_from_slice(color.code().as_bytes());
@@ -59,7 +59,8 @@ pub enum Color {
     DarkMagenta,
     DarkGray,
     White,
-    // dim backgrounds for rows that were added or removed, readable under white text
+    // dim backgrounds for rows that were added or removed, readable under white text. They are
+    // given by red, green and blue, as the palette has no green or red that dim.
     DeepGreen,
     DeepRed,
     // the same, stronger: the words that were edited in a line that was added or removed
@@ -79,29 +80,31 @@ pub enum Color {
     Rule,
 }
 impl Color {
+    // The color in the form the escape sequences take it after the 38 (text) or the 48 (background):
+    // 5 and the number of the color of the 256 color palette, or 2 and red, green and blue.
     fn code(&self) -> &str {
         match self {
-            Self::Black => "0",
-            Self::DarkRed => "1",
-            Self::DarkGreen => "2",
-            Self::DarkYellow => "3",
-            Self::DarkBlue => "4",
-            Self::DarkMagenta => "5",
-            Self::DarkGray => "8",
-            Self::White => "15",
-            Self::DeepGreen => "22",
-            Self::DeepRed => "52",
-            Self::StrongGreen => "28",
-            Self::StrongRed => "88",
-            Self::SyntaxKeyword => "177",
-            Self::SyntaxType => "80",
-            Self::SyntaxString => "180",
-            Self::SyntaxComment => "246",
-            Self::SyntaxNumber => "215",
-            Self::SyntaxPreproc => "111",
-            Self::SyntaxFunction => "229",
-            Self::Band => "236",
-            Self::Rule => "39",
+            Self::Black => "5;0",
+            Self::DarkRed => "5;1",
+            Self::DarkGreen => "5;2",
+            Self::DarkYellow => "5;3",
+            Self::DarkBlue => "5;4",
+            Self::DarkMagenta => "5;5",
+            Self::DarkGray => "5;8",
+            Self::White => "5;15",
+            Self::DeepGreen => "2;0;64;0",
+            Self::DeepRed => "2;64;0;0",
+            Self::StrongGreen => "2;0;108;0",
+            Self::StrongRed => "2;108;0;0",
+            Self::SyntaxKeyword => "5;177",
+            Self::SyntaxType => "5;80",
+            Self::SyntaxString => "5;180",
+            Self::SyntaxComment => "5;246",
+            Self::SyntaxNumber => "5;215",
+            Self::SyntaxPreproc => "5;111",
+            Self::SyntaxFunction => "5;229",
+            Self::Band => "5;236",
+            Self::Rule => "5;39",
         }
     }
 }
@@ -746,6 +749,19 @@ impl Drawer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colors_are_written_from_the_palette_or_by_their_parts() {
+        let background = |color| {
+            let mut buf = Vec::new();
+            set_background_color(&mut buf, color);
+            String::from_utf8(buf).unwrap()
+        };
+        assert_eq!(background(Color::Black), "\x1b[48;5;0m");
+        assert_eq!(background(Color::DeepGreen), "\x1b[48;2;0;64;0m");
+        assert_eq!(Color::DeepRed.to_string(), "\x1b[38;2;64;0;0m");
+        assert_eq!(Color::White.to_string(), "\x1b[38;5;15m");
+    }
 
     #[test]
     fn mouse_cells_map_to_rows_inside_the_border() {
