@@ -60,7 +60,7 @@ pub enum Color {
     DarkGray,
     White,
     // dim backgrounds for rows that were added or removed, readable under white text. They are
-    // given by red, green and blue, as the palette has no green or red that dim.
+    // given by red, green and blue, as the dimmest green and red of the palette are not dim enough.
     DeepGreen,
     DeepRed,
     // the same, stronger: the words that were edited in a line that was added or removed
@@ -209,6 +209,11 @@ impl Line {
 
     pub fn plain<S: Into<String>>(fg: Color, text: S) -> Self {
         Self { bg: Color::Black, spans: vec![Span::new(fg, text)] }
+    }
+
+    /// A line across a pane `width` cells wide.
+    pub fn rule(fg: Color, width: usize) -> Self {
+        Self::plain(fg, "\u{2500}".repeat(width))
     }
 }
 

@@ -908,7 +908,7 @@ impl Mode {
     // The strip under the commit list: what the list row cannot show of the commit under the
     // cursor, its whole message and who made it when.
     fn commit_detail(&self, width: usize, rows: usize) -> Vec<Line> {
-        let mut lines = vec![Line::plain(Color::DarkGray, "\u{2500}".repeat(width))];
+        let mut lines = vec![Line::rule(Color::DarkGray, width)];
 
         if let Some(entry) = self.selected_entry() {
             // the uncommitted changes have no hash, date or author to tell

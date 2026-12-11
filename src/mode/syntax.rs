@@ -123,31 +123,28 @@ const C_TYPES: &[&str] = &[
     "wchar_t", "_Bool", "_Complex", "FILE",
 ];
 
-/// The languages that have a highlighter.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Language {
-    C,
-}
-
-/// The language of the code in a file, from the end of its name. None when it is not known.
-pub fn language_of(path: &str) -> Option<Language> {
-    let extension = path.rsplit('.').next()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "inl" | "ipp" | "ispc" => Some(Language::C),
-        _ => None,
-    }
+/// True when the code in a file has a highlighter, which is told from the end of the name.
+pub fn is_highlighted(path: &str) -> bool {
+    let extension = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(extension.as_str(), "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "inl" | "ipp" | "ispc")
 }
 
 /// Highlights the lines of a piece of code one after the other. The state it carries from a line
 /// to the next is only that a block comment is open.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct Highlighter {
     in_comment: bool,
 }
 impl Highlighter {
-    /// A highlighter that starts in the middle of a block comment.
-    pub fn in_comment() -> Self {
-        Self { in_comment: true }
+    /// A highlighter for a piece of code that starts with `first_line`. It starts in the middle of
+    /// a block comment when the line looks like one of its lines, it starts with the * that they
+    /// have, as in " * text" or " */": what comes before is not known.
+    pub fn for_first_line(first_line: &str) -> Self {
+        let in_comment = match first_line.trim_start().strip_prefix('*') {
+            Some(after) => after.is_empty() || after.starts_with(' ') || after.starts_with('/'),
+            None => false,
+        };
+        Self { in_comment }
     }
 
     /// The pieces of the next line of code that are more than plain code, in order.
@@ -308,16 +305,6 @@ fn number_end(bytes: &[u8], start: usize) -> usize {
     at
 }
 
-/// True when the first line of a piece of code is in a block comment that was opened before it:
-/// it starts with the * that the lines of such a comment have, as in " * text" or " */".
-pub fn starts_in_comment(first_line: &str) -> bool {
-    let rest = first_line.trim_start();
-    match rest.strip_prefix('*') {
-        Some(after) => after.is_empty() || after.starts_with(' ') || after.starts_with('/'),
-        None => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,17 +383,17 @@ mod tests {
 
     #[test]
     fn files_are_told_by_their_ending() {
-        assert_eq!(language_of("a/b/code.CPP"), Some(Language::C));
-        assert_eq!(language_of("x.h"), Some(Language::C));
-        assert_eq!(language_of("notes.txt"), None);
-        assert_eq!(language_of("Makefile"), None);
+        assert!(is_highlighted("a/b/code.CPP"));
+        assert!(is_highlighted("x.h"));
+        assert!(!is_highlighted("notes.txt"));
+        assert!(!is_highlighted("Makefile"));
     }
 
     #[test]
     fn a_hunk_can_start_inside_a_comment() {
-        assert!(starts_in_comment(" * more text"));
-        assert!(starts_in_comment("   */"));
-        assert!(!starts_in_comment("*p = 1;"));
-        assert!(!starts_in_comment("int x;"));
+        assert_eq!(Highlighter::for_first_line(" * more text"), Highlighter { in_comment: true });
+        assert_eq!(Highlighter::for_first_line("   */"), Highlighter { in_comment: true });
+        assert_eq!(Highlighter::for_first_line("*p = 1;"), Highlighter::default());
+        assert_eq!(Highlighter::for_first_line("int x;"), Highlighter::default());
     }
 }

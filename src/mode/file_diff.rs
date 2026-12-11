@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::OnceLock};
+use std::{borrow::Cow, ops::Range, sync::OnceLock};
 
 use crate::{
     mode::{
@@ -11,6 +11,10 @@ use crate::{
 // Longest diff that is kept. A generated or minified file can have a diff of millions of lines,
 // the pane needs only the top of it and the rest would just eat memory.
 const MAX_LINES: usize = 20_000;
+
+// Longest line that is highlighted, in bytes. A generated table can have lines of many kilobytes
+// with a token for every few bytes, and every token costs memory and time at each redraw.
+const MAX_HIGHLIGHT_LINE_LEN: usize = 2000;
 
 const TAB_WIDTH: usize = 4;
 
@@ -33,8 +37,7 @@ pub enum DiffKind {
 impl DiffKind {
     pub fn color(&self) -> Color {
         match self {
-            Self::Added | Self::Removed | Self::Context => Color::White,
-            Self::Hunk => Color::White,
+            Self::Added | Self::Removed | Self::Context | Self::Hunk => Color::White,
             Self::Note => Color::DarkGray,
             Self::Rule => Color::Rule,
         }
@@ -92,8 +95,8 @@ pub struct DiffLine {
     pub kind: DiffKind,
     pub text: String,
     pub decor: Decor,
-    // the row of the diff that has the line this one is an edit of: a removed line and an added
-    // line that are alike, with some words changed
+    // for a removed line: the row of the diff that has the added line this one is an edit of, a
+    // line that is alike with some words changed
     pub partner: Option<usize>,
     // line numbers in the old and in the new file, 0 where the line is not in that file
     pub old_no: u32,
@@ -105,31 +108,14 @@ impl DiffLine {
     }
 }
 
-/// One side of a row of the side by side view.
-#[derive(Clone, Debug)]
-pub struct SplitCell {
-    // line number in the old (left) or new (right) file
-    pub no: u32,
-    pub kind: DiffKind,
-    // the code, without the +/- of the unified view
-    pub text: String,
-    pub decor: Decor,
-}
-
-#[derive(Clone, Debug)]
+/// A row of the side by side view. The numbers are rows of `Patch::unified`, which has the text.
+#[derive(Clone, Copy, Debug)]
 pub enum SplitRow {
     // a row over the full width: hunk header, line or note
-    Full(DiffKind, String, Decor),
-    // old side and new side, None where the other side has a line the first one has not
-    Pair(Option<SplitCell>, Option<SplitCell>),
-}
-
-/// The rows of the side by side view of a diff.
-#[derive(Clone, Debug, Default)]
-pub struct SplitView {
-    pub rows: Vec<SplitRow>,
-    // digits of the biggest line number
-    number_width: usize,
+    Full(usize),
+    // old side and new side, None where the other side has a line the first one has not; a line
+    // that did not change is on both sides
+    Pair(Option<usize>, Option<usize>),
 }
 
 /// The diff of one file, in the two shapes the pane can show.
@@ -137,8 +123,8 @@ pub struct SplitView {
 pub struct Patch {
     pub unified: Vec<DiffLine>,
     // made when the side by side view is first asked for: most of the time only the unified one
-    // is looked at, and a second copy of the text of a big diff is not free
-    split: OnceLock<SplitView>,
+    // is looked at
+    split: OnceLock<Vec<SplitRow>>,
     // cells of the longest line of code, to know how far the view can be scrolled to the right
     max_code_width: usize,
     // same for the longest hunk header ("@@ -1,2 +1,3 @@ function name"), which scrolls too
@@ -165,9 +151,18 @@ impl Patch {
     /// code: a context line is part of both, a removed line only of the old one, an added line
     /// only of the new one. Each hunk starts afresh, as what comes before it is not known.
     pub fn highlight(&mut self, path: &str) {
-        if syntax::language_of(path).is_none() {
+        if !syntax::is_highlighted(path) {
             return;
         }
+
+        // the lines that are too long have no tokens, and leave the state of the reading as it is
+        let tokens = |reader: &mut Highlighter, text: &str| {
+            if text.len() > MAX_HIGHLIGHT_LINE_LEN {
+                Vec::new()
+            } else {
+                reader.line(text)
+            }
+        };
 
         let (mut old, mut new) = (Highlighter::default(), Highlighter::default());
         let mut at_hunk_start = true;
@@ -176,26 +171,28 @@ impl Patch {
                 DiffKind::Hunk => {
                     at_hunk_start = true;
                     // what git tells of the place is code, a function name or the like
-                    line.decor.tokens = Highlighter::default().line(&line.text);
+                    line.decor.tokens = tokens(&mut Highlighter::default(), &line.text);
                 }
                 DiffKind::Note | DiffKind::Rule => (),
                 kind => {
                     if at_hunk_start {
                         at_hunk_start = false;
-                        let start = if syntax::starts_in_comment(&line.text) {
-                            Highlighter::in_comment()
-                        } else {
-                            Highlighter::default()
-                        };
-                        (old, new) = (start.clone(), start);
+                        old = Highlighter::for_first_line(&line.text);
+                        new = old.clone();
                     }
                     match kind {
-                        DiffKind::Removed => line.decor.tokens = old.line(&line.text),
-                        DiffKind::Added => line.decor.tokens = new.line(&line.text),
-                        // both files have it: the old reading goes on, only the new one is kept
+                        DiffKind::Removed => line.decor.tokens = tokens(&mut old, &line.text),
+                        DiffKind::Added => line.decor.tokens = tokens(&mut new, &line.text),
+                        // both files have it. When they read alike up to here the line is read
+                        // once; else the old reading goes on apart, and only the new one is kept
                         _ => {
-                            old.line(&line.text);
-                            line.decor.tokens = new.line(&line.text);
+                            let alike = old == new;
+                            line.decor.tokens = tokens(&mut new, &line.text);
+                            if alike {
+                                old = new.clone();
+                            } else {
+                                tokens(&mut old, &line.text);
+                            }
                         }
                     }
                 }
@@ -203,9 +200,9 @@ impl Patch {
         }
     }
 
-    /// The side by side view, made on the first call.
-    pub fn split_view(&self) -> &SplitView {
-        self.split.get_or_init(|| SplitView { rows: build_split(&self.unified), number_width: self.number_width })
+    /// The rows of the side by side view, made on the first call.
+    pub fn split_view(&self) -> &[SplitRow] {
+        self.split.get_or_init(|| build_split(&self.unified))
     }
 
     /// How many cells the code can be scrolled to the right in a pane `width` cells wide: up to
@@ -231,32 +228,37 @@ impl Patch {
     /// Number of rows of the unified or of the side by side view.
     pub fn row_count(&self, split: bool) -> usize {
         if split {
-            self.split_view().rows.len()
+            self.split_view().len()
         } else {
             self.unified.len()
         }
+    }
+
+    // The row of `unified` that is a row that goes across the pane, in the unified view and in the
+    // side by side view alike: the numbers (none in a header), the code, the color of the row. A
+    // line across the pane has no text.
+    fn full_row(&self, line: &DiffLine, width: usize, hscroll: usize, query: &[char]) -> Line {
+        if line.kind == DiffKind::Rule {
+            return Line::rule(Color::Rule, width);
+        }
+
+        // a note stays where it is when the code is scrolled, and has no line number, it starts
+        // at the left edge
+        let note = line.kind == DiffKind::Note;
+        let (text, decor) = scrolled(&line.text, &line.decor, if note { 0 } else { hscroll });
+        let mut spans = Vec::new();
+        if !note {
+            spans.push(Span::new(Color::DarkGray, numbers_text(line.old_no, line.new_no, self.number_width)));
+        }
+        spans.extend(code_spans(&text, line.kind.color(), None, line.kind.emphasis_bg(), &decor, query));
+        Line::new(line.kind.row_bg().unwrap_or(Color::Black), spans)
     }
 
     /// Rows of the unified view. The code is shifted `hscroll` cells to the left. The color of the
     /// row says if it was added or removed. The text that matches `query` stands out.
     pub fn unified_lines(&self, scroll: usize, height: usize, width: usize, hscroll: usize, query: &str) -> Vec<Line> {
         let query = lowered(query);
-        let mut lines = Vec::new();
-        for line in self.unified.iter().skip(scroll).take(height) {
-            if line.kind == DiffKind::Rule {
-                lines.push(rule_line(width));
-                continue;
-            }
-            let (text, decor) = scrolled_text(line.kind, &line.text, &line.decor, hscroll);
-            let mut spans = Vec::new();
-            // a note has no line number, it starts at the left edge
-            if line.kind != DiffKind::Note {
-                spans.push(Span::new(Color::DarkGray, numbers_text(line.old_no, line.new_no, self.number_width)));
-            }
-            spans.extend(code_spans(&text, line.kind.color(), None, line.kind.emphasis_bg(), &decor, &query));
-            lines.push(Line::new(line.kind.row_bg().unwrap_or(Color::Black), spans));
-        }
-        lines
+        self.unified.iter().skip(scroll).take(height).map(|line| self.full_row(line, width, hscroll, &query)).collect()
     }
 
     /// Rows of the side by side view for a pane `width` cells wide: old file on the left, new file
@@ -264,33 +266,41 @@ impl Patch {
     /// `hscroll` cells to the left. The text that matches `query` stands out.
     pub fn split_lines(&self, scroll: usize, height: usize, width: usize, hscroll: usize, query: &str) -> Vec<Line> {
         let (left_w, right_w) = side_widths(width);
-        let view = self.split_view();
         let query = lowered(query);
 
         let mut lines = Vec::new();
-        for row in view.rows.iter().skip(scroll).take(height) {
-            let line = match row {
-                SplitRow::Full(DiffKind::Rule, ..) => rule_line(width),
-                SplitRow::Full(kind, text, decor) => {
-                    let (text, decor) = scrolled_text(*kind, text, decor, hscroll);
-                    let mut spans = Vec::new();
-                    // the name in a hunk header starts where the code of the rows below it does
-                    if *kind != DiffKind::Note {
-                        spans.push(Span::new(Color::DarkGray, numbers_text(0, 0, view.number_width)));
-                    }
-                    spans.extend(code_spans(&text, kind.color(), None, None, &decor, &query));
-                    Line::new(kind.row_bg().unwrap_or(Color::Black), spans)
-                }
+        for row in self.split_view().iter().skip(scroll).take(height) {
+            lines.push(match *row {
+                SplitRow::Full(at) => self.full_row(&self.unified[at], width, hscroll, &query),
                 SplitRow::Pair(old, new) => {
-                    let mut spans = view.cell_spans(old, left_w, hscroll, &query);
+                    let mut spans = self.side_spans(old.map(|at| &self.unified[at]), false, left_w, hscroll, &query);
                     spans.push(Span::new(Color::DarkGray, "\u{2502}"));
-                    spans.extend(view.cell_spans(new, right_w, hscroll, &query));
+                    spans.extend(self.side_spans(new.map(|at| &self.unified[at]), true, right_w, hscroll, &query));
                     Line::new(Color::Black, spans)
                 }
-            };
-            lines.push(line);
+            });
         }
         lines
+    }
+
+    // Number and code of one side of a row of the side by side view, together exactly `width`
+    // cells. A line that was added or removed has its color on the whole side, the number too.
+    fn side_spans(&self, line: Option<&DiffLine>, new_side: bool, width: usize, hscroll: usize, query: &[char]) -> Vec<Span> {
+        let line = match line {
+            Some(line) => line,
+            None => return vec![Span::new(Color::White, fit("", width))],
+        };
+
+        // the number and the space after it
+        let gutter = self.number_width + 1;
+        let bg = line.kind.row_bg();
+        let no = if new_side { line.new_no } else { line.old_no };
+        let number = fit(&format!("{} ", number_text(no, self.number_width)), width.min(gutter));
+        let (code, decor) = scrolled(&line.text, &line.decor, hscroll);
+        let code = fit(&code, width.saturating_sub(gutter));
+        let mut spans = vec![Span::with_bg(Color::DarkGray, bg, number)];
+        spans.extend(code_spans(&code, line.kind.color(), bg, line.kind.emphasis_bg(), &decor, query));
+        spans
     }
 
     /// The row of the view that has `query` in its code (case ignored), the first one from row
@@ -305,9 +315,10 @@ impl Patch {
         }
 
         let start = if forward && start >= count { 0 } else { start.min(count - 1) };
-        (0..count)
-            .map(|step| if forward { (start + step) % count } else { (start + count - step) % count })
-            .find(|&row| self.row_has(split, row, &query))
+        (0..count).map(|step| if forward { (start + step) % count } else { (start + count - step) % count }).find(|&row| {
+            let (first, second) = self.unified_rows(split, row);
+            first.into_iter().chain(second).any(|at| has(&self.unified[at].text, &query))
+        })
     }
 
     /// The first row of a hunk header from row `start` on (it included) going down, or up when
@@ -315,11 +326,8 @@ impl Patch {
     pub fn find_hunk(&self, split: bool, start: usize, forward: bool) -> Option<usize> {
         let count = self.row_count(split);
         let is_hunk = |&row: &usize| {
-            if split {
-                matches!(self.split_view().rows[row], SplitRow::Full(DiffKind::Hunk, ..))
-            } else {
-                self.unified[row].kind == DiffKind::Hunk
-            }
+            let first = self.unified_rows(split, row).0;
+            first.map_or(false, |at| self.unified[at].kind == DiffKind::Hunk)
         };
         if forward {
             (start..count).find(is_hunk)
@@ -330,35 +338,15 @@ impl Patch {
         }
     }
 
-    // True when the code of the row has the lowercased `query`.
-    fn row_has(&self, split: bool, row: usize, query: &[char]) -> bool {
-        if split {
-            match &self.split_view().rows[row] {
-                SplitRow::Full(_, text, _) => has(text, query),
-                SplitRow::Pair(old, new) => old.iter().chain(new.iter()).any(|cell| has(&cell.text, query)),
-            }
-        } else {
-            has(&self.unified[row].text, query)
+    // The rows of `unified` that a row of the view shows: the row itself in the unified view, a
+    // full row or the line of one side of a pair in the side by side view.
+    fn unified_rows(&self, split: bool, row: usize) -> (Option<usize>, Option<usize>) {
+        if !split {
+            return (Some(row), None);
         }
-    }
-}
-impl SplitView {
-    // Number and code of one side, together exactly `width` cells. A row that was added or removed
-    // has its color on the whole side, the number too.
-    fn cell_spans(&self, cell: &Option<SplitCell>, width: usize, hscroll: usize, query: &[char]) -> Vec<Span> {
-        // the number and the space after it
-        let gutter = self.number_width + 1;
-        match cell {
-            Some(cell) => {
-                let bg = cell.kind.row_bg();
-                let number = fit(&format!("{:>w$} ", cell.no, w = self.number_width), width.min(gutter));
-                let (code, decor) = skip_cells_decor(&cell.text, hscroll, &cell.decor);
-                let code = fit(&code, width.saturating_sub(gutter));
-                let mut spans = vec![Span::with_bg(Color::DarkGray, bg, number)];
-                spans.extend(code_spans(&code, cell.kind.color(), bg, cell.kind.emphasis_bg(), &decor, query));
-                spans
-            }
-            None => vec![Span::new(Color::White, fit("", width))],
+        match self.split_view()[row] {
+            SplitRow::Full(at) => (Some(at), None),
+            SplitRow::Pair(old, new) => (old, new),
         }
     }
 }
@@ -366,6 +354,22 @@ impl SplitView {
 // The chars of a text in lower case, to compare ignoring the case.
 fn lowered(text: &str) -> Vec<char> {
     text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+}
+
+// Where the lowercased `query` (not empty) starts in the lowercased chars, the matches that do
+// not overlap.
+fn match_starts(lower: &[char], query: &[char]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while at + query.len() <= lower.len() {
+        if lower[at..at + query.len()] == *query {
+            starts.push(at);
+            at += query.len();
+        } else {
+            at += 1;
+        }
+    }
+    starts
 }
 
 // True when `text` has the lowercased `query` (not empty) in it. This is asked for every row of
@@ -377,27 +381,31 @@ fn has(text: &str, query: &[char]) -> bool {
         let same = |window: &[u8]| window.iter().zip(query).all(|(byte, q)| byte.to_ascii_lowercase() as char == *q);
         return text.as_bytes().windows(query.len()).any(same);
     }
-    lowered(text).windows(query.len()).any(|window| window == query)
+    !match_starts(&lowered(text), query).is_empty()
 }
 
-// A row that is a line across a pane `width` cells wide.
-fn rule_line(width: usize) -> Line {
-    Line::plain(Color::Rule, "\u{2500}".repeat(width))
+// The number of a line in front of its code, `width` digits wide, blank when it is 0.
+fn number_text(no: u32, width: usize) -> String {
+    if no == 0 {
+        " ".repeat(width)
+    } else {
+        format!("{:>w$}", no, w = width)
+    }
 }
 
-// The line numbers in front of a row, each `width` digits wide and blank when it is 0.
+// The line numbers in front of a row: the old one, a space, the new one, a space.
 fn numbers_text(old_no: u32, new_no: u32, width: usize) -> String {
-    let number = |no: u32| if no == 0 { " ".repeat(width) } else { format!("{:>w$}", no, w = width) };
-    format!("{} {} ", number(old_no), number(new_no))
+    format!("{} {} ", number_text(old_no, width), number_text(new_no, width))
 }
 
 // The text of a row after the code was scrolled `hscroll` cells to the left, with its decor moved
-// along. A hunk header moves with the code, a note stays where it is.
-fn scrolled_text(kind: DiffKind, text: &str, decor: &Decor, hscroll: usize) -> (String, Decor) {
-    if kind == DiffKind::Note {
-        (text.to_owned(), Decor::default())
+// along. Nothing is copied when the code is not scrolled, the usual case.
+fn scrolled<'a>(text: &'a str, decor: &'a Decor, hscroll: usize) -> (Cow<'a, str>, Cow<'a, Decor>) {
+    if hscroll == 0 {
+        (Cow::Borrowed(text), Cow::Borrowed(decor))
     } else {
-        skip_cells_decor(text, hscroll, decor)
+        let (text, decor) = skip_cells_decor(text, hscroll, decor);
+        (Cow::Owned(text), Cow::Owned(decor))
     }
 }
 
@@ -412,52 +420,45 @@ fn code_spans(text: &str, fg: Color, bg: Option<Color>, emphasis: Option<Color>,
         return vec![Span::with_bg(fg, bg, text)];
     }
 
-    // how each char is shown: 0 as the row is, 1 edited, 2 found by the search; and the class of
-    // the piece of code it is in
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut style = vec![0u8; chars.len()];
-    let mut class = vec![None; chars.len()];
-    for (k, (byte, _)) in chars.iter().enumerate() {
-        if marks.iter().any(|mark| mark.contains(byte)) {
-            style[k] = 1;
-        }
-    }
-    for (range, token_class) in &decor.tokens {
-        for (k, (byte, _)) in chars.iter().enumerate() {
-            if range.contains(byte) {
-                class[k] = Some(*token_class);
-            }
-        }
-    }
+    // the chars that the search found, by their place in the text
+    let mut found = vec![false; if query.is_empty() { 0 } else { text.chars().count() }];
     if !query.is_empty() {
-        let lower = lowered(text);
-        let mut at = 0;
-        while at + query.len() <= lower.len() {
-            if lower[at..at + query.len()] == *query {
-                style[at..at + query.len()].fill(2);
-                at += query.len();
-            } else {
-                at += 1;
-            }
+        for start in match_starts(&lowered(text), query) {
+            found[start..start + query.len()].fill(true);
         }
     }
 
-    // one span for each run of chars that are shown the same way
+    // The marks and the tokens are in order and do not overlap, so a cursor on each goes along
+    // with the chars. A run of chars that are shown the same way is one span.
+    let (mut mark, mut token) = (0, 0);
     let mut spans = Vec::new();
-    let mut start = 0;
-    while start < chars.len() {
-        let same = |k: usize| style[k] == style[start] && class[k] == class[start];
-        let end = (start..chars.len()).find(|&k| !same(k)).unwrap_or(chars.len());
-        let (from, to) = (chars[start].0, chars.get(end).map_or(text.len(), |next| next.0));
-        let token_fg = class[start].map_or(fg, |class| class.color());
-        let (run_fg, run_bg) = match style[start] {
-            0 => (token_fg, bg),
-            1 => (token_fg, emphasis),
-            _ => (Color::Black, Some(MATCH_BG)),
+    let mut run: Option<(usize, (Color, Option<Color>))> = None;
+    let mut end_run = |run: &mut Option<(usize, (Color, Option<Color>))>, to: usize| {
+        if let Some((from, (run_fg, run_bg))) = run.take() {
+            spans.push(Span::with_bg(run_fg, run_bg, &text[from..to]));
+        }
+    };
+    for (k, (byte, _)) in text.char_indices().enumerate() {
+        while mark < marks.len() && marks[mark].end <= byte {
+            mark += 1;
+        }
+        while token < decor.tokens.len() && decor.tokens[token].0.end <= byte {
+            token += 1;
+        }
+
+        let style = if found.get(k) == Some(&true) {
+            (Color::Black, Some(MATCH_BG))
+        } else {
+            let token_fg = decor.tokens.get(token).filter(|t| t.0.start <= byte).map_or(fg, |t| t.1.color());
+            let edited = marks.get(mark).map_or(false, |range| range.start <= byte);
+            (token_fg, if edited { emphasis } else { bg })
         };
-        spans.push(Span::with_bg(run_fg, run_bg, &text[from..to]));
-        start = end;
+        if run.map_or(true, |(_, current)| current != style) {
+            end_run(&mut run, byte);
+            run = Some((byte, style));
+        }
     }
+    end_run(&mut run, text.len());
     if spans.is_empty() {
         spans.push(Span::with_bg(fg, bg, ""));
     }
@@ -511,37 +512,31 @@ fn fit(text: &str, width: usize) -> String {
 // an edit of one another (see `mark_edits`) share a row; between two such pairs the lines that
 // have no partner are set against each other in order.
 fn build_split(lines: &[DiffLine]) -> Vec<SplitRow> {
-    fn cell(no: u32, line: &DiffLine) -> SplitCell {
-        SplitCell { no, kind: line.kind, text: line.text.clone(), decor: line.decor.clone() }
-    }
-
-    // the cells of a change are kept with the row of the unified view they come from
-    type Cells = Vec<(usize, SplitCell)>;
-
-    fn flush(rows: &mut Vec<SplitRow>, lines: &[DiffLine], removed: &mut Cells, added: &mut Cells) {
+    // `removed` and `added` are the rows of `lines` of a change
+    fn flush(rows: &mut Vec<SplitRow>, lines: &[DiffLine], removed: &mut Vec<usize>, added: &mut Vec<usize>) {
         let mut added = added.drain(..).peekable();
         let (mut loose_removed, mut loose_added) = (Vec::new(), Vec::new());
-        for (at, old) in removed.drain(..) {
-            match lines[at].partner {
+        for old in removed.drain(..) {
+            match lines[old].partner {
                 Some(partner) => {
                     // the added lines before the partner have none themselves
-                    while let Some((_, new)) = added.next_if(|(added_at, _)| *added_at < partner) {
+                    while let Some(new) = added.next_if(|&new| new < partner) {
                         loose_added.push(new);
                     }
                     set_against(rows, &mut loose_removed, &mut loose_added);
-                    if let Some((_, new)) = added.next() {
+                    if let Some(new) = added.next() {
                         rows.push(SplitRow::Pair(Some(old), Some(new)));
                     }
                 }
                 None => loose_removed.push(old),
             }
         }
-        loose_added.extend(added.map(|(_, new)| new));
+        loose_added.extend(added);
         set_against(rows, &mut loose_removed, &mut loose_added);
     }
 
     // the first removed line sits against the first added one, and so on
-    fn set_against(rows: &mut Vec<SplitRow>, removed: &mut Vec<SplitCell>, added: &mut Vec<SplitCell>) {
+    fn set_against(rows: &mut Vec<SplitRow>, removed: &mut Vec<usize>, added: &mut Vec<usize>) {
         let mut removed = removed.drain(..);
         let mut added = added.drain(..);
         loop {
@@ -556,16 +551,11 @@ fn build_split(lines: &[DiffLine]) -> Vec<SplitRow> {
     let (mut removed, mut added) = (Vec::new(), Vec::new());
     for (at, line) in lines.iter().enumerate() {
         match line.kind {
-            DiffKind::Removed => removed.push((at, cell(line.old_no, line))),
-            DiffKind::Added => added.push((at, cell(line.new_no, line))),
+            DiffKind::Removed => removed.push(at),
+            DiffKind::Added => added.push(at),
             kind => {
                 flush(&mut rows, lines, &mut removed, &mut added);
-                match kind {
-                    DiffKind::Context => {
-                        rows.push(SplitRow::Pair(Some(cell(line.old_no, line)), Some(cell(line.new_no, line))))
-                    }
-                    _ => rows.push(SplitRow::Full(kind, line.text.clone(), line.decor.clone())),
-                }
+                rows.push(if kind == DiffKind::Context { SplitRow::Pair(Some(at), Some(at)) } else { SplitRow::Full(at) });
             }
         }
     }
@@ -575,7 +565,7 @@ fn build_split(lines: &[DiffLine]) -> Vec<SplitRow> {
 
 // Find the lines of the diff that are an edit of one another, to show the words that were
 // changed. A run of removed lines followed by a run of added lines is a change: the lines of it
-// that are alike get each other as partner and the changed parts as marks.
+// that are alike get the changed parts as marks, and the removed one the added one as partner.
 fn mark_edits(lines: &mut [DiffLine]) {
     let mut at = 0;
     while at < lines.len() {
@@ -583,43 +573,38 @@ fn mark_edits(lines: &mut [DiffLine]) {
         let added_end = removed_end + lines[removed_end..].iter().take_while(|line| line.kind == DiffKind::Added).count();
 
         if removed_end > at && added_end > removed_end {
-            let paired = {
+            let pairs = {
                 let minus: Vec<&str> = lines[at..removed_end].iter().map(|line| line.text.as_str()).collect();
                 let plus: Vec<&str> = lines[removed_end..added_end].iter().map(|line| line.text.as_str()).collect();
                 pair_lines(&minus, &plus)
             };
-            for (minus, plus) in paired.pairs {
-                lines[at + minus].partner = Some(removed_end + plus);
-                lines[removed_end + plus].partner = Some(at + minus);
-            }
-            for (line, marks) in lines[at..removed_end].iter_mut().zip(paired.minus_marks) {
-                line.decor.marks = marks;
-            }
-            for (line, marks) in lines[removed_end..added_end].iter_mut().zip(paired.plus_marks) {
-                line.decor.marks = marks;
+            for pair in pairs {
+                lines[at + pair.minus].partner = Some(removed_end + pair.plus);
+                lines[at + pair.minus].decor.marks = pair.minus_marks;
+                lines[removed_end + pair.plus].decor.marks = pair.plus_marks;
             }
         }
         at = added_end.max(at + 1);
     }
 }
 
-// What git tells of the place of a hunk, after its numbers: the function name, for a header like
-// "@@ -12,5 +14,6 @@ int main(void)". Empty when there is none.
-fn hunk_fragment(header: &str) -> &str {
-    let numbers = header.get(2..).unwrap_or("");
-    numbers.find("@@").map_or("", |end| numbers[end + 2..].trim())
-}
+// What a hunk header "@@ -12,5 +14,6 @@ int main(void)" tells: the first line numbers (old, new) and
+// the function name git found for the place, which is empty when it found none.
+fn hunk_header(header: &str) -> ((u32, u32), &str) {
+    let rest = header.get(2..).unwrap_or("");
+    let (numbers, name) = match rest.find("@@") {
+        Some(end) => (&rest[..end], rest[end + 2..].trim()),
+        None => (rest, ""),
+    };
 
-// First line numbers of a hunk header "@@ -12,5 +14,6 @@": (old, new).
-fn hunk_start(header: &str) -> (u32, u32) {
-    let mut fields = header.split_whitespace().skip(1);
+    let mut fields = numbers.split_whitespace();
     let mut number = || {
         let field = fields.next().unwrap_or("");
         field.trim_start_matches(|c| c == '-' || c == '+').split(',').next().and_then(|n| n.parse().ok()).unwrap_or(1)
     };
     let old = number();
     let new = number();
-    (old, new)
+    ((old, new), name)
 }
 
 /// Turn the output of "git show -- <file>" into rows. The file header (diff --git, index, ---, +++)
@@ -648,31 +633,28 @@ pub fn parse_diff(text: &str) -> Patch {
             Some('@') => DiffKind::Hunk,
             Some(_) => DiffKind::Note,
         };
-        let text = match kind {
-            // the first char is the +, - or space, it is not code
-            DiffKind::Added | DiffKind::Removed | DiffKind::Context => expand_tabs(line.get(1..).unwrap_or("")),
-            DiffKind::Hunk => hunk_fragment(line).to_owned(),
-            DiffKind::Note | DiffKind::Rule => line.to_owned(),
-        };
-        let mut row = DiffLine::new(kind, text);
-        match kind {
+        let row = match kind {
             // the header has no numbers of its own: they are those of the row below it
-            DiffKind::Hunk => (old_no, new_no) = hunk_start(line),
-            DiffKind::Context => {
-                (row.old_no, row.new_no) = (old_no, new_no);
-                old_no += 1;
-                new_no += 1;
+            DiffKind::Hunk => {
+                let (start, name) = hunk_header(line);
+                (old_no, new_no) = start;
+                DiffLine::new(kind, name.to_owned())
             }
-            DiffKind::Removed => {
-                row.old_no = old_no;
-                old_no += 1;
+            DiffKind::Added | DiffKind::Removed | DiffKind::Context => {
+                // the first char is the +, - or space, it is not code
+                let mut row = DiffLine::new(kind, expand_tabs(line.get(1..).unwrap_or("")));
+                if kind != DiffKind::Added {
+                    row.old_no = old_no;
+                    old_no += 1;
+                }
+                if kind != DiffKind::Removed {
+                    row.new_no = new_no;
+                    new_no += 1;
+                }
+                row
             }
-            DiffKind::Added => {
-                row.new_no = new_no;
-                new_no += 1;
-            }
-            DiffKind::Note | DiffKind::Rule => (),
-        }
+            _ => DiffLine::new(kind, line.to_owned()),
+        };
         // the hunks are set apart by a line in front of each, but the first
         if kind == DiffKind::Hunk && !lines.is_empty() {
             lines.push(DiffLine::new(DiffKind::Rule, String::new()));
@@ -737,13 +719,14 @@ mod tests {
     fn changes_are_paired_and_numbered() {
         let text = "@@ -5,4 +5,4 @@\n a\n-b\n-c\n+B\n d\n";
         let patch = parse_diff(text);
-        let pair = |i: usize| match &patch.split_view().rows[i] {
-            SplitRow::Pair(old, new) => {
-                (old.as_ref().map(|c| (c.no, c.text.clone())), new.as_ref().map(|c| (c.no, c.text.clone())))
-            }
+        let pair = |i: usize| match patch.split_view()[i] {
+            SplitRow::Pair(old, new) => (
+                old.map(|at| (patch.unified[at].old_no, patch.unified[at].text.clone())),
+                new.map(|at| (patch.unified[at].new_no, patch.unified[at].text.clone())),
+            ),
             SplitRow::Full(..) => panic!("full row"),
         };
-        assert_eq!(patch.split_view().rows.len(), 5);
+        assert_eq!(patch.split_view().len(), 5);
         assert_eq!(pair(2), (Some((6, "b".to_owned())), Some((6, "B".to_owned()))));
         // "c" has nothing against it
         assert_eq!(pair(3), (Some((7, "c".to_owned())), None));
@@ -786,13 +769,7 @@ mod tests {
 
     #[test]
     fn added_and_removed_rows_have_a_background() {
-        let patch = parse_diff(
-            "@@ -1,2 +1,2 @@
- ctx
--old
-+new
-",
-        );
+        let patch = parse_diff("@@ -1,2 +1,2 @@\n ctx\n-old\n+new\n");
         let unified = patch.unified_lines(0, 10, 80, 0, "");
         let bgs: Vec<_> = unified.iter().map(|line| line.bg).collect();
         // the header is a band, the lines that did not change have no color
@@ -807,14 +784,7 @@ mod tests {
 
     #[test]
     fn rows_are_found_ignoring_case_and_wrap_round() {
-        let patch = parse_diff(
-            "@@ -1,4 +1,4 @@
- a Foo
--bar
-+FOO bar
- z
-",
-        );
+        let patch = parse_diff("@@ -1,4 +1,4 @@\n a Foo\n-bar\n+FOO bar\n z\n");
         // the +/- in front is no code
         assert_eq!(patch.find_row(false, "-bar", 0, true), None);
         assert_eq!(patch.find_row(false, "foo", 0, true), Some(1));
@@ -832,11 +802,7 @@ mod tests {
 
     #[test]
     fn matches_stand_out_in_the_code_only() {
-        let patch = parse_diff(
-            "@@ -1 +1 @@
-+a Foo b foo
-",
-        );
+        let patch = parse_diff("@@ -1 +1 @@\n+a Foo b foo\n");
         let line = &patch.unified_lines(0, 5, 80, 0, "FOO")[1];
         let marked: Vec<&str> = line.spans.iter().filter(|s| s.bg.is_some()).map(|s| s.text.as_str()).collect();
         assert_eq!(marked, ["Foo", "foo"]);
@@ -865,9 +831,11 @@ mod tests {
     fn lines_that_are_an_edit_share_a_row() {
         let text = "@@ -1,2 +1,3 @@\n-first line here\n-second line here\n+first line there\n+a brand new unrelated statement\n+second line there\n";
         let patch = parse_diff(text);
-        let rows = &patch.split_view().rows;
-        let pair = |i: usize| match &rows[i] {
-            SplitRow::Pair(old, new) => (old.as_ref().map(|c| c.text.clone()), new.as_ref().map(|c| c.text.clone())),
+        let rows = patch.split_view();
+        let pair = |i: usize| match rows[i] {
+            SplitRow::Pair(old, new) => {
+                (old.map(|at| patch.unified[at].text.clone()), new.map(|at| patch.unified[at].text.clone()))
+            }
             SplitRow::Full(..) => panic!("full row"),
         };
         assert_eq!(rows.len(), 4);
@@ -898,8 +866,8 @@ mod tests {
         // the header has no numbers, they are those of the row below it
         assert_eq!(rows, ["      ", " 8 10 a", " 9    b", "   11 c", "10 12 d"]);
         // the split view has the same numbers, one on each side
-        let SplitRow::Pair(Some(old), Some(new)) = &patch.split_view().rows[3] else { panic!("not a pair") };
-        assert_eq!((old.no, new.no), (10, 12));
+        let SplitRow::Pair(Some(old), Some(new)) = patch.split_view()[3] else { panic!("not a pair") };
+        assert_eq!((patch.unified[old].old_no, patch.unified[new].new_no), (10, 12));
     }
 
     #[test]
@@ -973,7 +941,23 @@ mod tests {
             assert_eq!(rows[2].spans[0].text, line);
             assert_eq!(rows[2].spans[0].fg, Color::Rule);
         }
-        assert!(matches!(patch.split_view().rows[2], SplitRow::Full(DiffKind::Rule, ..)));
+        assert!(matches!(patch.split_view()[2], SplitRow::Full(at) if patch.unified[at].kind == DiffKind::Rule));
+    }
+
+    #[test]
+    fn rows_that_are_not_scrolled_are_not_copied() {
+        let decor = Decor::default();
+        assert!(matches!(scrolled("abc", &decor, 0), (Cow::Borrowed(_), Cow::Borrowed(_))));
+        assert!(matches!(scrolled("abc", &decor, 1), (Cow::Owned(_), Cow::Owned(_))));
+    }
+
+    #[test]
+    fn long_lines_have_no_tokens() {
+        let long = format!("int x = {};", "1 + ".repeat(MAX_HIGHLIGHT_LINE_LEN));
+        let mut patch = parse_diff(&format!("@@ -1 +1 @@\n {}\n int y;\n", long));
+        patch.highlight("a.c");
+        assert!(patch.unified[1].decor.tokens.is_empty());
+        assert!(!patch.unified[2].decor.tokens.is_empty());
     }
 
     #[test]

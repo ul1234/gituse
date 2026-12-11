@@ -32,9 +32,17 @@ const MAX_TABLE_CELLS: usize = 250_000;
 const PAIR_WINDOW: usize = 64;
 const MAX_CHANGE_LINES: usize = 2000;
 
-const KEEP: u8 = 0;
-const DELETE: u8 = 1;
-const INSERT: u8 = 2;
+// Most cells of all the tables that align the lines of one change. The tables of a change of
+// many lines that look alike but are not would take minutes to fill; over the budget the lines
+// that are left are not aligned, they count as changed from end to end.
+const MAX_CHANGE_CELLS: usize = 20_000_000;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Op {
+    Keep,
+    Delete,
+    Insert,
+}
 
 /// The parts of two lines that make the difference: byte ranges of the old and of the new line,
 /// and how different the lines are, from 0.0 (same words) to 1.0 (nothing in common).
@@ -45,15 +53,14 @@ pub struct LineEdit {
     pub distance: f64,
 }
 
-/// What `pair_lines` found out about the removed (minus) and the added (plus) lines of a change.
-#[derive(Debug, Default)]
-pub struct Paired {
-    /// (minus index, plus index) of the lines that are an edit of one another. Both indexes grow
-    /// from one pair to the next.
-    pub pairs: Vec<(usize, usize)>,
-    /// The edited parts of each minus line and of each plus line, empty for a line with no pair.
-    pub minus_marks: Vec<Vec<Range<usize>>>,
-    pub plus_marks: Vec<Vec<Range<usize>>>,
+/// A removed (minus) line and an added (plus) line of a change that are an edit of one another,
+/// with the edited parts of each.
+#[derive(Debug)]
+pub struct LinePair {
+    pub minus: usize,
+    pub plus: usize,
+    pub minus_marks: Vec<Range<usize>>,
+    pub plus_marks: Vec<Range<usize>>,
 }
 
 // One line cut in tokens: a word is one token, any other char is one token by itself.
@@ -118,38 +125,44 @@ impl<'a> Interner<'a> {
 pub fn diff_lines(old: &str, new: &str) -> LineEdit {
     let mut interner = Interner::default();
     let (old, new) = (interner.tokenize(old), interner.tokenize(new));
-    diff_tokens(&old, &new, &interner.widths)
+    let mut budget = MAX_CHANGE_CELLS;
+    diff_tokens(&old, &new, &interner.widths, &mut budget)
 }
 
-fn diff_tokens(old: &Tokens, new: &Tokens, widths: &[u32]) -> LineEdit {
+// The bytes and the cells of `count` tokens of a line, from the token `at` on.
+fn measure(line: &Tokens, at: usize, count: usize, widths: &[u32]) -> (usize, u32) {
+    let bytes = line.tokens[at..at + count].iter().map(|token| token.len()).sum();
+    let cells = line.ids[at..at + count].iter().map(|&id| widths[id as usize]).sum();
+    (bytes, cells)
+}
+
+// The edit that turns `old` into `new`; the table that aligns them is paid from `budget`.
+fn diff_tokens(old: &Tokens, new: &Tokens, widths: &[u32], budget: &mut usize) -> LineEdit {
     let (mut old_at, mut new_at) = (0, 0); // token index
     let (mut old_byte, mut new_byte) = (0, 0);
     let (mut changed, mut kept) = (0, 0); // cells
     let mut edit = LineEdit::default();
 
-    for (op, count) in align(&old.ids, &new.ids) {
+    for (op, count) in align(&old.ids, &new.ids, budget) {
         match op {
-            KEEP => {
-                let kept_ids = &old.ids[old_at..old_at + count];
-                kept += kept_ids.iter().map(|&id| widths[id as usize]).sum::<u32>();
-                let bytes: usize = old.tokens[old_at..old_at + count].iter().map(|token| token.len()).sum();
+            Op::Keep => {
+                let (bytes, cells) = measure(old, old_at, count, widths);
+                kept += cells;
                 old_at += count;
                 new_at += count;
                 old_byte += bytes;
                 new_byte += bytes;
             }
-            DELETE => {
-                let ids = &old.ids[old_at..old_at + count];
-                changed += ids.iter().map(|&id| widths[id as usize]).sum::<u32>();
-                let bytes: usize = old.tokens[old_at..old_at + count].iter().map(|token| token.len()).sum();
+            Op::Delete => {
+                let (bytes, cells) = measure(old, old_at, count, widths);
+                changed += cells;
                 push_range(&mut edit.old, old_byte..old_byte + bytes);
                 old_at += count;
                 old_byte += bytes;
             }
-            _ => {
-                let ids = &new.ids[new_at..new_at + count];
-                changed += ids.iter().map(|&id| widths[id as usize]).sum::<u32>();
-                let bytes: usize = new.tokens[new_at..new_at + count].iter().map(|token| token.len()).sum();
+            Op::Insert => {
+                let (bytes, cells) = measure(new, new_at, count, widths);
+                changed += cells;
                 push_range(&mut edit.new, new_byte..new_byte + bytes);
                 new_at += count;
                 new_byte += bytes;
@@ -185,27 +198,30 @@ fn bridge_blanks(ranges: &mut Vec<Range<usize>>, text: &str) {
     *ranges = joined;
 }
 
-// The edit operations that turn the token ids `x` into `y`, as runs of (operation, count).
-fn align(x: &[u32], y: &[u32]) -> Vec<(u8, usize)> {
+// The edit operations that turn the token ids `x` into `y`, as runs of (operation, count). The
+// table that is filled for the tokens that differ takes its cells from `budget`.
+fn align(x: &[u32], y: &[u32], budget: &mut usize) -> Vec<(Op, usize)> {
     let prefix = x.iter().zip(y).take_while(|(a, b)| a == b).count();
     let suffix = x[prefix..].iter().rev().zip(y[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
     let (x_mid, y_mid) = (&x[prefix..x.len() - suffix], &y[prefix..y.len() - suffix]);
 
     let mut runs = Vec::new();
-    push_run(&mut runs, KEEP, prefix);
-    if (x_mid.len() + 1).saturating_mul(y_mid.len() + 1) > MAX_TABLE_CELLS {
-        push_run(&mut runs, DELETE, x_mid.len());
-        push_run(&mut runs, INSERT, y_mid.len());
+    push_run(&mut runs, Op::Keep, prefix);
+    let cells = (x_mid.len() + 1).saturating_mul(y_mid.len() + 1);
+    if cells > MAX_TABLE_CELLS || cells > *budget {
+        push_run(&mut runs, Op::Delete, x_mid.len());
+        push_run(&mut runs, Op::Insert, y_mid.len());
     } else {
+        *budget -= cells;
         for op in align_table(x_mid, y_mid) {
             push_run(&mut runs, op, 1);
         }
     }
-    push_run(&mut runs, KEEP, suffix);
+    push_run(&mut runs, Op::Keep, suffix);
     runs
 }
 
-fn push_run(runs: &mut Vec<(u8, usize)>, op: u8, count: usize) {
+fn push_run(runs: &mut Vec<(Op, usize)>, op: Op, count: usize) {
     match runs.last_mut() {
         _ if count == 0 => (),
         Some(last) if last.0 == op => last.1 += count,
@@ -216,35 +232,35 @@ fn push_run(runs: &mut Vec<(u8, usize)>, op: u8, count: usize) {
 // The cheapest edit operations, one for each token, with the cost model of the constants above.
 // The table has a row for each token of `y` and a column for each token of `x`; a cell holds the
 // last operation of the cheapest way to get there, and the way back is read from it.
-fn align_table(x: &[u32], y: &[u32]) -> Vec<u8> {
+fn align_table(x: &[u32], y: &[u32]) -> Vec<Op> {
     let cols = x.len() + 1;
-    let mut ops = vec![KEEP; cols * (y.len() + 1)];
+    let mut ops = vec![Op::Keep; cols * (y.len() + 1)];
 
     // the first row: the first i tokens of x deleted
     let mut prev_cost: Vec<u32> = (0..cols as u32).map(|i| i * DELETION_COST + NEW_GROUP_COST).collect();
     prev_cost[0] = 0;
-    ops[1..cols].fill(DELETE);
+    ops[1..cols].fill(Op::Delete);
     let mut cost = vec![0; cols];
 
     for (j, y_token) in y.iter().enumerate() {
         let row = (j + 1) * cols;
         // the first column: the first j+1 tokens of y inserted
         cost[0] = (j as u32 + 1) * INSERTION_COST + NEW_GROUP_COST;
-        ops[row] = INSERT;
-        let (mut left_cost, mut left_op) = (cost[0], INSERT);
+        ops[row] = Op::Insert;
+        let (mut left_cost, mut left_op) = (cost[0], Op::Insert);
 
         for (i, x_token) in x.iter().enumerate() {
             let col = i + 1;
             let up_op = ops[row - cols + col];
-            let insert = prev_cost[col] + INSERTION_COST + u32::from(up_op == KEEP);
-            let delete = left_cost + DELETION_COST + u32::from(left_op == KEEP);
+            let insert = prev_cost[col] + INSERTION_COST + u32::from(up_op == Op::Keep);
+            let delete = left_cost + DELETION_COST + u32::from(left_op == Op::Keep);
 
-            let (mut best, mut op) = (insert, INSERT);
+            let (mut best, mut op) = (insert, Op::Insert);
             if delete < best {
-                (best, op) = (delete, DELETE);
+                (best, op) = (delete, Op::Delete);
             }
             if x_token == y_token && prev_cost[i] < best {
-                (best, op) = (prev_cost[i], KEEP);
+                (best, op) = (prev_cost[i], Op::Keep);
             }
             cost[col] = best;
             ops[row + col] = op;
@@ -260,9 +276,9 @@ fn align_table(x: &[u32], y: &[u32]) -> Vec<u8> {
         let op = ops[row * cols + col];
         path.push(op);
         match op {
-            INSERT => row -= 1,
-            DELETE => col -= 1,
-            _ => {
+            Op::Insert => row -= 1,
+            Op::Delete => col -= 1,
+            Op::Keep => {
                 col -= 1;
                 row -= 1;
             }
@@ -300,19 +316,20 @@ fn too_different(a: &Tokens, b: &Tokens, widths: &[u32]) -> bool {
 /// Find the lines of a change that are an edit of one another: the removed lines `minus` and the
 /// added lines `plus`, in the order of the diff. Each removed line is paired with the first of the
 /// added lines after the last pair that is close enough to it, the lines passed over stay alone.
-/// A change that is too big, or has a very long line, is not paired.
-pub fn pair_lines(minus: &[&str], plus: &[&str]) -> Paired {
-    let mut paired =
-        Paired { pairs: Vec::new(), minus_marks: vec![Vec::new(); minus.len()], plus_marks: vec![Vec::new(); plus.len()] };
+/// The pairs come in the order of both sides. A change that is too big, or has a very long line,
+/// is not paired.
+pub fn pair_lines(minus: &[&str], plus: &[&str]) -> Vec<LinePair> {
+    let mut pairs = Vec::new();
     let too_big = minus.len() > MAX_CHANGE_LINES || plus.len() > MAX_CHANGE_LINES;
     if too_big || minus.iter().chain(plus).any(|line| line.len() > MAX_LINE_LEN) {
-        return paired;
+        return pairs;
     }
 
     let mut interner = Interner::default();
     let minus_tokens: Vec<Tokens> = minus.iter().map(|line| interner.tokenize(line)).collect();
     let plus_tokens: Vec<Tokens> = plus.iter().map(|line| interner.tokenize(line)).collect();
 
+    let mut budget = MAX_CHANGE_CELLS;
     let mut next_plus = 0;
     for (minus_at, minus_line) in minus_tokens.iter().enumerate() {
         let window = next_plus..plus_tokens.len().min(next_plus + PAIR_WINDOW);
@@ -321,17 +338,15 @@ pub fn pair_lines(minus: &[&str], plus: &[&str]) -> Paired {
             if too_different(minus_line, plus_line, &interner.widths) {
                 continue;
             }
-            let edit = diff_tokens(minus_line, plus_line, &interner.widths);
+            let edit = diff_tokens(minus_line, plus_line, &interner.widths, &mut budget);
             if edit.distance <= MAX_LINE_DISTANCE {
-                paired.pairs.push((minus_at, plus_at));
-                paired.minus_marks[minus_at] = edit.old;
-                paired.plus_marks[plus_at] = edit.new;
+                pairs.push(LinePair { minus: minus_at, plus: plus_at, minus_marks: edit.old, plus_marks: edit.new });
                 next_plus = plus_at + 1;
                 break;
             }
         }
     }
-    paired
+    pairs
 }
 
 #[cfg(test)]
@@ -375,30 +390,44 @@ mod tests {
     fn a_new_line_in_the_middle_does_not_shift_the_pairs() {
         let minus = ["first line here", "second line here", "third line here"];
         let plus = ["first line there", "a brand new unrelated statement", "second line there", "third line there"];
-        let paired = pair_lines(&minus, &plus);
-        assert_eq!(paired.pairs, [(0, 0), (1, 2), (2, 3)]);
-        assert_eq!(parts(minus[1], &paired.minus_marks[1]), ["here"]);
-        assert_eq!(parts(plus[2], &paired.plus_marks[2]), ["there"]);
-        assert!(paired.plus_marks[1].is_empty());
+        let pairs = pair_lines(&minus, &plus);
+        let found: Vec<_> = pairs.iter().map(|pair| (pair.minus, pair.plus)).collect();
+        assert_eq!(found, [(0, 0), (1, 2), (2, 3)]);
+        assert_eq!(parts(minus[1], &pairs[1].minus_marks), ["here"]);
+        assert_eq!(parts(plus[2], &pairs[1].plus_marks), ["there"]);
     }
 
     #[test]
     fn lines_with_nothing_in_common_are_not_paired() {
-        let paired = pair_lines(&["alpha beta gamma"], &["one two three four"]);
-        assert!(paired.pairs.is_empty());
+        assert!(pair_lines(&["alpha beta gamma"], &["one two three four"]).is_empty());
     }
 
     #[test]
     fn long_lines_are_not_paired() {
         let long = "word ".repeat(MAX_LINE_LEN);
-        assert!(pair_lines(&[long.as_str()], &[long.as_str()]).pairs.is_empty());
+        assert!(pair_lines(&[long.as_str()], &[long.as_str()]).is_empty());
     }
 
     #[test]
     fn huge_tables_are_one_change() {
         let x: Vec<u32> = (0..800).collect();
         let y: Vec<u32> = (1000..1800).collect();
-        assert_eq!(align(&x, &y), [(DELETE, 800), (INSERT, 800)]);
+        let mut budget = MAX_CHANGE_CELLS;
+        assert_eq!(align(&x, &y, &mut budget), [(Op::Delete, 800), (Op::Insert, 800)]);
+    }
+
+    #[test]
+    fn a_spent_budget_leaves_the_tokens_unaligned() {
+        let (x, y) = ([1, 2, 3], [1, 9, 3]);
+        let mut plenty = MAX_CHANGE_CELLS;
+        assert_eq!(align(&x, &y, &mut plenty), [(Op::Keep, 1), (Op::Delete, 1), (Op::Insert, 1), (Op::Keep, 1)]);
+        // the middle is 1 x 1 tokens: a 2 x 2 table, and the budget has 3 cells
+        let mut budget = 3;
+        assert_eq!(align(&x, &y, &mut budget), [(Op::Keep, 1), (Op::Delete, 1), (Op::Insert, 1), (Op::Keep, 1)]);
+        assert_eq!(budget, 3);
+        let mut enough = 4;
+        align(&x, &y, &mut enough);
+        assert_eq!(enough, 0);
     }
 
     #[test]
