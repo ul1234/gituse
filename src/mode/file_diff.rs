@@ -64,10 +64,13 @@ pub struct DiffLine {
     // the row of the diff that has the line this one is an edit of: a removed line and an added
     // line that are alike, with some words changed
     pub partner: Option<usize>,
+    // line numbers in the old and in the new file, 0 where the line is not in that file
+    pub old_no: u32,
+    pub new_no: u32,
 }
 impl DiffLine {
     fn new(kind: DiffKind, text: String) -> Self {
-        Self { kind, text, marks: Vec::new(), partner: None }
+        Self { kind, text, marks: Vec::new(), partner: None, old_no: 0, new_no: 0 }
     }
 }
 
@@ -110,6 +113,8 @@ pub struct Patch {
     max_code_width: usize,
     // same for the longest hunk header ("@@ -1,2 +1,3 @@ function name"), which scrolls too
     max_hunk_width: usize,
+    // digits of the biggest line number
+    number_width: usize,
 }
 impl Patch {
     fn new(unified: Vec<DiffLine>) -> Self {
@@ -121,34 +126,40 @@ impl Patch {
             .unwrap_or(0);
         let max_hunk_width =
             unified.iter().filter(|line| line.kind == DiffKind::Hunk).map(|line| text_width(&line.text)).max().unwrap_or(0);
-        Self { unified, split: OnceLock::new(), max_code_width, max_hunk_width }
+        let max_no = unified.iter().map(|line| line.old_no.max(line.new_no)).max().unwrap_or(0);
+        Self { unified, split: OnceLock::new(), max_code_width, max_hunk_width, number_width: max_no.to_string().len() }
     }
 
     /// The side by side view, made on the first call.
     pub fn split_view(&self) -> &SplitView {
-        self.split.get_or_init(|| {
-            let rows = build_split(&self.unified);
-            let max_no = rows
-                .iter()
-                .filter_map(|row| match row {
-                    SplitRow::Pair(old, new) => Some(old.iter().chain(new.iter()).map(|cell| cell.no).max()),
-                    SplitRow::Full(..) => None,
-                })
-                .flatten()
-                .max()
-                .unwrap_or(0);
-            SplitView { rows, number_width: max_no.to_string().len() }
-        })
+        self.split.get_or_init(|| SplitView { rows: build_split(&self.unified), number_width: self.number_width })
     }
 
     /// How many cells the code can be scrolled to the right in a pane `width` cells wide: up to
     /// the point where the longest line ends at the right edge.
     pub fn max_hscroll(&self, split: bool, width: usize) -> usize {
-        let visible = if split { side_widths(width).0.saturating_sub(self.split_view().number_width + 1) } else { width };
+        let visible = if split {
+            side_widths(width).0.saturating_sub(self.number_width + 1)
+        } else {
+            width.saturating_sub(self.unified_gutter())
+        };
         let code = self.max_code_width.saturating_sub(visible);
         // a hunk header takes the whole width
         let hunk = self.max_hunk_width.saturating_sub(width);
         code.max(hunk)
+    }
+
+    // Cells of the line numbers in front of a row of the unified view: the number in the old file,
+    // a space, the number in the new file, a space.
+    fn unified_gutter(&self) -> usize {
+        2 * self.number_width + 2
+    }
+
+    // The line numbers of a row of the unified view, blank where the line is not in that file.
+    fn unified_numbers(&self, line: &DiffLine) -> String {
+        let number =
+            |no: u32| if no == 0 { " ".repeat(self.number_width) } else { format!("{:>w$}", no, w = self.number_width) };
+        format!("{} {} ", number(line.old_no), number(line.new_no))
     }
 
     /// Number of rows of the unified or of the side by side view.
@@ -167,7 +178,12 @@ impl Patch {
         let mut lines = Vec::new();
         for line in self.unified.iter().skip(scroll).take(height) {
             let (text, marks) = scrolled_text(line.kind, &line.text, &line.marks, hscroll);
-            let spans = code_spans(&text, line.kind.color(), None, line.kind.emphasis_bg(), &marks, &query);
+            let mut spans = Vec::new();
+            // a header or a note has no line number, it starts at the left edge
+            if matches!(line.kind, DiffKind::Added | DiffKind::Removed | DiffKind::Context) {
+                spans.push(Span::new(Color::DarkGray, self.unified_numbers(line)));
+            }
+            spans.extend(code_spans(&text, line.kind.color(), None, line.kind.emphasis_bg(), &marks, &query));
             lines.push(Line::new(line.kind.row_bg().unwrap_or(Color::Black), spans));
         }
         lines
@@ -449,28 +465,15 @@ fn build_split(lines: &[DiffLine]) -> Vec<SplitRow> {
 
     let mut rows = Vec::new();
     let (mut removed, mut added) = (Vec::new(), Vec::new());
-    let (mut old_no, mut new_no) = (1, 1);
     for (at, line) in lines.iter().enumerate() {
         match line.kind {
-            DiffKind::Removed => {
-                removed.push((at, cell(old_no, line)));
-                old_no += 1;
-            }
-            DiffKind::Added => {
-                added.push((at, cell(new_no, line)));
-                new_no += 1;
-            }
+            DiffKind::Removed => removed.push((at, cell(line.old_no, line))),
+            DiffKind::Added => added.push((at, cell(line.new_no, line))),
             kind => {
                 flush(&mut rows, lines, &mut removed, &mut added);
                 match kind {
                     DiffKind::Context => {
-                        rows.push(SplitRow::Pair(Some(cell(old_no, line)), Some(cell(new_no, line))));
-                        old_no += 1;
-                        new_no += 1;
-                    }
-                    DiffKind::Hunk => {
-                        (old_no, new_no) = hunk_start(&line.text);
-                        rows.push(SplitRow::Full(kind, line.text.clone()));
+                        rows.push(SplitRow::Pair(Some(cell(line.old_no, line)), Some(cell(line.new_no, line))))
                     }
                     _ => rows.push(SplitRow::Full(kind, line.text.clone())),
                 }
@@ -532,6 +535,7 @@ pub fn parse_diff(text: &str) -> Patch {
 
     let mut in_header = has_hunk;
     let mut lines = Vec::new();
+    let (mut old_no, mut new_no) = (1, 1);
     for line in text.lines() {
         if in_header {
             in_header = !line.starts_with("@@");
@@ -553,7 +557,25 @@ pub fn parse_diff(text: &str) -> Patch {
             DiffKind::Added | DiffKind::Removed | DiffKind::Context => expand_tabs(line.get(1..).unwrap_or("")),
             _ => line.to_owned(),
         };
-        lines.push(DiffLine::new(kind, text));
+        let mut line = DiffLine::new(kind, text);
+        match kind {
+            DiffKind::Hunk => (old_no, new_no) = hunk_start(&line.text),
+            DiffKind::Context => {
+                (line.old_no, line.new_no) = (old_no, new_no);
+                old_no += 1;
+                new_no += 1;
+            }
+            DiffKind::Removed => {
+                line.old_no = old_no;
+                old_no += 1;
+            }
+            DiffKind::Added => {
+                line.new_no = new_no;
+                new_no += 1;
+            }
+            DiffKind::Note => (),
+        }
+        lines.push(line);
 
         if lines.len() >= MAX_LINES {
             lines.push(DiffLine::new(DiffKind::Note, "... diff too long, the rest is not shown".to_owned()));
@@ -646,7 +668,8 @@ mod tests {
 
         let patch = parse_diff("@@ -1 +1 @@\n+abcdef\n");
         let row = |line: &Line| line.spans.iter().map(|s| s.text.as_str()).collect::<String>();
-        assert_eq!(row(&patch.unified_lines(0, 5, 2, "")[1]), "cdef");
+        // the numbers (none in the old file, 1 in the new one) stay where they are
+        assert_eq!(row(&patch.unified_lines(0, 5, 2, "")[1]), "  1 cdef");
         assert_eq!(row(&patch.unified_lines(0, 5, 2, "")[0]), " -1 +1 @@");
         let split = patch.split_lines(0, 5, 21, 2, "");
         assert!(split[1].spans.iter().any(|s| s.text.starts_with("cdef")));
@@ -713,7 +736,7 @@ mod tests {
         let marked: Vec<&str> = line.spans.iter().filter(|s| s.bg.is_some()).map(|s| s.text.as_str()).collect();
         assert_eq!(marked, ["Foo", "foo"]);
         let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(text, "a Foo b foo");
+        assert_eq!(text, "  1 a Foo b foo");
     }
 
     #[test]
@@ -759,6 +782,17 @@ mod tests {
             assert_eq!(patch.find_hunk(split, 3, false), Some(2));
             assert_eq!(patch.find_hunk(split, 1, false), Some(0));
         }
+    }
+
+    #[test]
+    fn unified_rows_have_the_line_numbers_of_both_files() {
+        let patch = parse_diff("@@ -8,3 +10,3 @@\n a\n-b\n+c\n d\n");
+        let row = |line: &Line| line.spans.iter().map(|s| s.text.as_str()).collect::<String>();
+        let rows: Vec<String> = patch.unified_lines(0, 10, 0, "").iter().map(row).collect();
+        assert_eq!(rows, ["@@ -8,3 +10,3 @@", " 8 10 a", " 9    b", "   11 c", "10 12 d"]);
+        // the split view has the same numbers, one on each side
+        let SplitRow::Pair(Some(old), Some(new)) = &patch.split_view().rows[3] else { panic!("not a pair") };
+        assert_eq!((old.no, new.no), (10, 12));
     }
 
     #[test]
