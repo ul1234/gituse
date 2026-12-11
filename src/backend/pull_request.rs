@@ -8,6 +8,7 @@ use std::{
 };
 
 use super::BackendResult;
+use crate::platform::hide_console;
 
 /// A pull request that has a commit.
 #[derive(Clone, Debug, PartialEq)]
@@ -17,8 +18,6 @@ pub struct PullRequest {
     pub state: String,
     pub title: String,
     pub url: String,
-    // how many more pull requests have the commit, only the first one is looked at
-    pub others: usize,
 }
 
 // The place the repository is on.
@@ -97,44 +96,41 @@ fn unescape(text: &str) -> String {
     result
 }
 
-// The pull request in the answer of a host, None when the commit has none. The error text of a
-// host that did not like the question is an error.
-fn parse_answer(host: &Host, json: &str) -> BackendResult<Option<PullRequest>> {
-    // both hosts say what is wrong in a "message"
-    let failed = match host {
-        Host::GitHub { .. } => json.trim_start().starts_with('{'),
-        Host::Bitbucket { .. } => json.contains("\"errors\":"),
-    };
-    if failed {
-        return Err(unescape(field(json, "message").unwrap_or("the host did not give a list of pull requests")));
-    }
+// What a host says when it did not like the question, both of them in a "message".
+fn failure(json: &str) -> String {
+    unescape(field(json, "message").unwrap_or("the host did not give a list of pull requests"))
+}
 
-    let (number, state, url, others) = match host {
-        Host::GitHub { .. } => {
-            let count = json.matches("\"merge_commit_sha\":").count();
-            match (field(json, "number"), field(json, "html_url")) {
-                (Some(number), Some(url)) if count > 0 => (number, field(json, "state"), url.to_owned(), count - 1),
-                _ => return Ok(None),
-            }
-        }
-        Host::Bitbucket { base, project, repo } => {
-            let count: usize = field(json, "size").and_then(|size| size.parse().ok()).unwrap_or(0);
-            match field(json, "id") {
-                Some(number) if count > 0 => {
-                    let url = format!("{}/projects/{}/repos/{}/pull-requests/{}", base, project, repo, number);
-                    (number, field(json, "state"), url, count - 1)
-                }
-                _ => return Ok(None),
-            }
-        }
-    };
-
-    Ok(Some(PullRequest {
+// The pull request that is the first object of an answer.
+fn first_pull_request(json: &str, number: &str, url: String) -> PullRequest {
+    PullRequest {
         number: number.to_owned(),
-        state: state.unwrap_or("").to_owned(),
+        state: field(json, "state").unwrap_or("").to_owned(),
         title: unescape(field(json, "title").unwrap_or("")),
         url,
-        others,
+    }
+}
+
+// The pull request in the answer of GitHub: a list, empty when the commit has none, or an object
+// when something is wrong.
+fn parse_github(json: &str) -> BackendResult<Option<PullRequest>> {
+    if json.trim_start().starts_with('{') {
+        return Err(failure(json));
+    }
+    Ok(match (field(json, "number"), field(json, "html_url")) {
+        (Some(number), Some(url)) => Some(first_pull_request(json, number, url.to_owned())),
+        _ => None,
+    })
+}
+
+// The pull request in the answer of Bitbucket Server, which has no "id" unless there is a pull
+// request in the "values".
+fn parse_bitbucket(json: &str, base: &str, project: &str, repo: &str) -> BackendResult<Option<PullRequest>> {
+    if json.contains("\"errors\":") {
+        return Err(failure(json));
+    }
+    Ok(field(json, "id").map(|number| {
+        first_pull_request(json, number, format!("{}/projects/{}/repos/{}/pull-requests/{}", base, project, repo, number))
     }))
 }
 
@@ -182,14 +178,7 @@ fn get(url: &str, headers: &[&str], login: Option<(String, String)>) -> BackendR
     command.args(["--silent", "--show-error", "--location", "--max-time", "20", "--config", "-"]);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    // no console window flashing up over the program
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-
-    let mut child = command.spawn().map_err(|error| format!("could not start curl: {}", error))?;
+    let mut child = hide_console(&mut command).spawn().map_err(|error| format!("could not start curl: {}", error))?;
 
     // the lines of a curl config, a quote or a backslash in a value needs a backslash
     let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
@@ -220,19 +209,19 @@ fn get(url: &str, headers: &[&str], login: Option<(String, String)>) -> BackendR
 pub fn find(remote_url: &str, sha: &str) -> BackendResult<Option<PullRequest>> {
     let host = parse_remote(remote_url).ok_or_else(|| format!("the remote {} is not GitHub or Bitbucket", remote_url))?;
 
-    let answer = match &host {
+    match &host {
         Host::GitHub { owner, repo } => {
-            let url = format!("https://api.github.com/repos/{}/{}/commits/{}/pulls", owner, repo, sha);
-            get(&url, &["Accept: application/vnd.github+json", "User-Agent: gituse"], None)?
+            // the first one is all that is used
+            let url = format!("https://api.github.com/repos/{}/{}/commits/{}/pulls?per_page=1", owner, repo, sha);
+            parse_github(&get(&url, &["Accept: application/vnd.github+json", "User-Agent: gituse"], None)?)
         }
         Host::Bitbucket { base, project, repo } => {
             let url =
-                format!("{}/rest/api/1.0/projects/{}/repos/{}/commits/{}/pull-requests?limit=10", base, project, repo, sha);
+                format!("{}/rest/api/1.0/projects/{}/repos/{}/commits/{}/pull-requests?limit=1", base, project, repo, sha);
             let login = credentials(base.trim_start_matches("https://"));
-            get(&url, &[], login)?
+            parse_bitbucket(&get(&url, &[], login)?, base, project, repo)
         }
-    };
-    parse_answer(&host, &answer)
+    }
 }
 
 #[cfg(test)]
@@ -269,31 +258,28 @@ mod tests {
 
     #[test]
     fn bitbucket_answer_gives_the_first_pull_request() {
-        let host = parse_remote("https://bb.example.net/scm/TM/cue.git").unwrap();
+        let parse = |json| parse_bitbucket(json, "https://bb.example.net", "TM", "cue");
         let json = r#"{"size":2,"limit":10,"isLastPage":true,"values":[{"id":59716,"version":3,"title":"NFG-1: fix","description":"x","state":"MERGED","author":{"user":{"id":5}}},{"id":59000,"state":"OPEN"}],"start":0}"#;
-        let pr = parse_answer(&host, json).unwrap().unwrap();
+        let pr = parse(json).unwrap().unwrap();
         assert_eq!(pr.number, "59716");
         assert_eq!(pr.state, "MERGED");
         assert_eq!(pr.title, "NFG-1: fix");
         assert_eq!(pr.url, "https://bb.example.net/projects/TM/repos/cue/pull-requests/59716");
-        assert_eq!(pr.others, 1);
 
         let none = r#"{"size":0,"limit":10,"isLastPage":true,"values":[],"start":0}"#;
-        assert_eq!(parse_answer(&host, none), Ok(None));
+        assert_eq!(parse(none), Ok(None));
         let error = r#"{"errors":[{"message":"Commit 'x' does not exist","exceptionName":"NoSuchCommit"}]}"#;
-        assert_eq!(parse_answer(&host, error), Err("Commit 'x' does not exist".to_owned()));
+        assert_eq!(parse(error), Err("Commit 'x' does not exist".to_owned()));
     }
 
     #[test]
     fn github_answer_gives_the_first_pull_request() {
-        let host = parse_remote("https://github.com/o/r.git").unwrap();
         let json = r#"[{"url":"u","id":123456,"html_url":"https://github.com/o/r/pull/7","number":7,"state":"closed","title":"Add it","user":{"html_url":"https://github.com/me"},"merge_commit_sha":"abc"}]"#;
-        let pr = parse_answer(&host, json).unwrap().unwrap();
+        let pr = parse_github(json).unwrap().unwrap();
         assert_eq!((pr.number.as_str(), pr.state.as_str(), pr.title.as_str()), ("7", "closed", "Add it"));
         assert_eq!(pr.url, "https://github.com/o/r/pull/7");
-        assert_eq!(pr.others, 0);
 
-        assert_eq!(parse_answer(&host, "[]"), Ok(None));
-        assert_eq!(parse_answer(&host, r#"{"message":"Not Found"}"#), Err("Not Found".to_owned()));
+        assert_eq!(parse_github("[]"), Ok(None));
+        assert_eq!(parse_github(r#"{"message":"Not Found"}"#), Err("Not Found".to_owned()));
     }
 }

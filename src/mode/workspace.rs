@@ -7,14 +7,14 @@ use std::{
 };
 
 use crate::{
-    backend::{Backend, BackendResult, DiffSource, FileStatus, LogEntry, RevisionEntry, BASE_BRANCH},
+    backend::{pull_request, Backend, BackendResult, DiffSource, FileStatus, LogEntry, RevisionEntry, BASE_BRANCH},
     mode::{
         file_diff::{parse_diff, Patch},
         file_tree::{build_rows, TreeRow, TreeRowKind},
         selection::Selection,
         *,
     },
-    platform::{open_in_editor, open_url, set_clipboard_text, Key, MouseEvent, MouseKind},
+    platform::{open_in_zed, open_url, set_clipboard_text, Key, MouseEvent, MouseKind},
     ui::{shown_char, text_width, Color, Drawer, Layout, Line, Rect, Span},
 };
 
@@ -765,13 +765,27 @@ impl Mode {
         let text = match self.focus {
             Focus::Commits => self.selected_commit().and_then(|hash| ctx.backend.full_hash(hash).ok()),
             Focus::Files => self.diff_target().map(|(_, path)| path),
-            Focus::Diff => self.diff_target().map(|(_, path)| format!("{}:{}", path, self.line_at(self.key_row()))),
+            Focus::Diff => self.diff_target().map(|(_, path)| format!("{}:{}", path, self.line_at(self.diff_scroll))),
         };
         self.notice = match text {
             Some(text) if set_clipboard_text(&text) => format!("copied {}", text),
             Some(_) => "could not copy to the clipboard".to_owned(),
             None => "nothing to copy here".to_owned(),
         };
+    }
+
+    // Show `waiting` in the header, and in its place what `work` gives when it is done. The work
+    // is slow (git, the network) and runs in a thread.
+    fn notice_later<F>(&mut self, ctx: &ModeContext, waiting: String, work: F)
+    where
+        F: 'static + Send + FnOnce(&dyn Backend) -> String,
+    {
+        self.notice = waiting;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let text = work(ctx.backend.deref());
+            ctx.event_sender.send_response(ModeResponse::Workspace(Response::Notice(text)));
+        });
     }
 
     // b: who last changed the line at the top of the diff, found by git in a thread.
@@ -781,15 +795,10 @@ impl Mode {
             None => return,
         };
         let line = self.line_at(self.key_row());
-        self.notice = format!("blame {}:{} ...", path, line);
-
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let text = match ctx.backend.blame_line(&source, &path, line) {
-                Ok(text) => format!("{}:{}  {}", path, line, text),
-                Err(error) => format!("blame {}:{} failed: {}", path, line, error.trim()),
-            };
-            ctx.event_sender.send_response(ModeResponse::Workspace(Response::Notice(text)));
+        let at = format!("{}:{}", path, line);
+        self.notice_later(ctx, format!("blame {} ...", at), move |backend| match backend.blame_line(&source, &path, line) {
+            Ok(text) => format!("{}  {}", at, text),
+            Err(error) => format!("blame {} failed: {}", at, error.trim()),
         });
     }
 
@@ -803,14 +812,12 @@ impl Mode {
                 return;
             }
         };
-        self.notice = format!("looking for the pull request of {} ...", hash);
-
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let text = match ctx.backend.pull_request(&hash) {
+        let waiting = format!("looking for the pull request of {} ...", hash);
+        self.notice_later(ctx, waiting, move |backend| {
+            let found = backend.full_hash(&hash).and_then(|full| pull_request::find(&backend.remote_url()?, &full));
+            match found {
                 Ok(Some(pr)) => {
-                    let more = if pr.others > 0 { format!(" (+{} more)", pr.others) } else { String::new() };
-                    let what = format!("#{} [{}] {}{}", pr.number, pr.state, pr.title, more);
+                    let what = format!("#{} [{}] {}", pr.number, pr.state, pr.title);
                     if open_url(&pr.url) {
                         format!("opened {}", what)
                     } else {
@@ -819,8 +826,7 @@ impl Mode {
                 }
                 Ok(None) => format!("{} has no pull request", hash),
                 Err(error) => format!("pull request of {}: {}", hash, error.trim()),
-            };
-            ctx.event_sender.send_response(ModeResponse::Workspace(Response::Notice(text)));
+            }
         });
     }
 
@@ -839,7 +845,7 @@ impl Mode {
         let full = std::env::current_dir().map(|dir| dir.join(&relative)).unwrap_or_else(|_| relative.into());
         self.notice = if !full.exists() {
             format!("{} is not in the working tree (deleted or renamed)", path)
-        } else if !open_in_editor(&full, line) {
+        } else if !open_in_zed(&full, line) {
             "could not start zed, is it on the PATH?".to_owned()
         } else if source.is_worktree() {
             format!("opened {}:{} in zed", path, line)

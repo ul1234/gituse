@@ -232,8 +232,8 @@ pub trait Backend: 'static + Send + Sync {
     /// Who last changed a line of the new file of `source` (the line number is the one of that
     /// file): the commit, the author, the date and the subject in one line.
     fn blame_line(&self, source: &DiffSource, path: &str, line: u32) -> BackendResult<String>;
-    /// The pull request of a commit on the host of the repository, None when it has none.
-    fn pull_request(&self, revision: &str) -> BackendResult<Option<pull_request::PullRequest>>;
+    /// The URL of the remote the repository comes from.
+    fn remote_url(&self) -> BackendResult<String>;
 
     fn branches(&self) -> BackendResult<Vec<BranchEntry>>;
     fn new_branch(&self, name: &str) -> BackendResult<()>;

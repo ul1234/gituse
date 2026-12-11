@@ -128,46 +128,47 @@ pub fn set_clipboard_text(_text: &str) -> bool {
     false
 }
 
-/// Open `path` at `line` in the Zed editor, through its command line tool. Zed puts the file in
-/// the window of the project it belongs to when there is one. The tool is not waited for, it
-/// returns at once. False when it could not be started (it is not on the PATH).
-pub fn open_in_editor(path: &std::path::Path, line: u32) -> bool {
-    let mut command = std::process::Command::new("zed");
-    command
-        .arg(format!("{}:{}", path.display(), line))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-
-    // no console window flashing up over the program
+/// Keep a console window from flashing up over the program when `command` is started. Only
+/// Windows opens one, for a program that is not a window of its own.
+pub fn hide_console(command: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    command
+}
 
-    command.spawn().is_ok()
+// Start a program that has nothing to say to us and is not waited for. False when it could not
+// be started.
+fn spawn_detached(mut command: std::process::Command) -> bool {
+    let null = std::process::Stdio::null;
+    command.stdin(null()).stdout(null()).stderr(null());
+    hide_console(&mut command).spawn().is_ok()
+}
+
+/// Open `path` at `line` in the Zed editor, through its command line tool. Zed puts the file in
+/// the window of the project it belongs to when there is one. False when the tool could not be
+/// started (it is not on the PATH).
+pub fn open_in_zed(path: &std::path::Path, line: u32) -> bool {
+    let mut command = std::process::Command::new("zed");
+    command.arg(format!("{}:{}", path.display(), line));
+    spawn_detached(command)
 }
 
 /// Open a web page in the browser of the system. False when that could not be started.
 pub fn open_url(url: &str) -> bool {
-    #[cfg(windows)]
-    let mut command = {
-        // the same call the shell makes for a link, no command line that would read the & of a URL
-        use std::os::windows::process::CommandExt;
+    // on Windows the call the shell makes for a link, no command line that would read the & of a URL
+    let mut command = if cfg!(windows) {
         let mut command = std::process::Command::new("rundll32");
-        command.args(["url.dll,FileProtocolHandler", url]).creation_flags(0x0800_0000);
+        command.arg("url.dll,FileProtocolHandler");
         command
+    } else {
+        std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
     };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
-        command.arg(url);
-        command
-    };
-    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    command.spawn().is_ok()
+    command.arg(url);
+    spawn_detached(command)
 }
 
 // ========================================================= UNIX

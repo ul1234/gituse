@@ -5,7 +5,6 @@ use std::{
 };
 
 use super::{
-    pull_request::{self, PullRequest},
     Backend, BackendResult, BranchEntry, DiffSource, FileStatus, LogEntry, Process, RevisionEntry, RevisionInfo, StashEntry,
     StatusInfo, TagEntry,
 };
@@ -452,12 +451,9 @@ impl Backend for Git {
         Ok(Process::spawn("git", &["show", "-s", "--format=%h  %aN  %as  %s", hash])?.wait()?.trim().to_owned())
     }
 
-    fn pull_request(&self, revision: &str) -> BackendResult<Option<PullRequest>> {
-        let hash = self.full_hash(revision)?;
-        let remote = self.remote()?;
-        let remote = remote.lines().next().unwrap_or("origin");
-        let url = Process::spawn("git", &["remote", "get-url", remote])?.wait()?;
-        pull_request::find(&url, &hash)
+    fn remote_url(&self) -> BackendResult<String> {
+        // the remote of the branch, else origin, with the rewrites of the config applied
+        Ok(Process::spawn("git", &["ls-remote", "--get-url"])?.wait()?.trim().to_owned())
     }
 
     fn branches(&self) -> BackendResult<Vec<BranchEntry>> {
