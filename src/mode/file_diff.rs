@@ -338,6 +338,25 @@ impl Patch {
         }
     }
 
+    /// The line of the new file that a row of the view stands for, to open the file there. A row
+    /// without a line in the new file (a removed line, a header) stands for the next line that
+    /// has one, or for the last one when the diff ends with removed lines.
+    pub fn new_line_at(&self, split: bool, row: usize) -> Option<u32> {
+        if row >= self.row_count(split) {
+            return None;
+        }
+        let (first, second) = self.unified_rows(split, row);
+        // on a pair the new side is the second line
+        let at = second.or(first)?;
+        let line = &self.unified[at];
+        if line.new_no > 0 {
+            return Some(line.new_no);
+        }
+        let ahead = self.unified[at..].iter().find(|line| line.new_no > 0);
+        let behind = self.unified[..at].iter().rev().find(|line| line.new_no > 0);
+        ahead.or(behind).map(|line| line.new_no)
+    }
+
     // The rows of `unified` that a row of the view shows: the row itself in the unified view, a
     // full row or the line of one side of a pair in the side by side view.
     fn unified_rows(&self, split: bool, row: usize) -> (Option<usize>, Option<usize>) {
@@ -868,6 +887,22 @@ mod tests {
         // the split view has the same numbers, one on each side
         let SplitRow::Pair(Some(old), Some(new)) = patch.split_view()[3] else { panic!("not a pair") };
         assert_eq!((patch.unified[old].old_no, patch.unified[new].new_no), (10, 12));
+    }
+
+    #[test]
+    fn a_row_stands_for_a_line_of_the_new_file() {
+        // rows: header, a (10), b removed, c added (11), d (12)
+        let patch = parse_diff("@@ -8,3 +10,3 @@\n a\n-b\n+c\n d\n");
+        let lines: Vec<_> = (0..5).map(|row| patch.new_line_at(false, row)).collect();
+        // the header and the removed line stand for the next line that is in the new file
+        assert_eq!(lines, [Some(10), Some(10), Some(11), Some(11), Some(12)]);
+        // the split view has a pair for b and c, which is the new line
+        assert_eq!(patch.new_line_at(true, 2), Some(11));
+        assert_eq!(patch.new_line_at(false, 9), None);
+
+        // a diff that ends with removed lines stands for the last line of the new file
+        let patch = parse_diff("@@ -1,2 +1,1 @@\n a\n-b\n");
+        assert_eq!(patch.new_line_at(false, 2), Some(1));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::{
         selection::Selection,
         *,
     },
-    platform::{set_clipboard_text, Key, MouseEvent, MouseKind},
+    platform::{open_in_editor, set_clipboard_text, Key, MouseEvent, MouseKind},
     ui::{shown_char, text_width, Color, Drawer, Layout, Line, Rect, Span},
 };
 
@@ -528,17 +528,18 @@ impl Mode {
             | (Key::Right, Some(TreeRowKind::Dir { path, collapsed: true }))
             | (Key::Left, Some(TreeRowKind::Dir { path, collapsed: false })) => self.toggle_folder(path),
             // go and read the diff of the file
-            (Key::Enter | Key::Right, Some(TreeRowKind::File { .. })) => self.focus = Focus::Diff,
+            (Key::Enter, Some(TreeRowKind::File { .. })) => self.focus = Focus::Diff,
+            // open the file in the editor, at its first change
+            (Key::Char('e'), Some(TreeRowKind::File { .. })) => self.open_diff_row(0),
             // a file in a folder: close the folder, the cursor goes to it
             (Key::Left, Some(TreeRowKind::File { .. })) if self.parent_folder(self.file_select.cursor).is_some() => {
                 self.close_parent_folder(available_height)
             }
-            // nothing left to close: give the keys back to the commit list
-            (Key::Left, _) => self.focus = Focus::Commits,
             _ => (),
         }
 
-        // Left is "back" for the whole program, but here it belongs to the tree
+        // Left is "back" for the whole program, but here it belongs to the tree. The panes are
+        // changed with Tab only, so the arrows stay in the pane they are used in.
         ModeStatus { pending_input: key == Key::Left }
     }
 
@@ -555,16 +556,16 @@ impl Mode {
         };
         self.diff_scroll = scrolled(self.diff_scroll, self.diff_len(), height, scroll_key);
 
-        // Right and Left move the code sideways, for lines that are longer than the pane. Left
-        // with nothing scrolled goes back to the tree.
+        // Right and Left move the code sideways, for lines that are longer than the pane. They
+        // stop at the edges and never change the pane, it would be too easy to do by mistake.
         let width = Layout::new(ctx.viewport_size).diff.inner_width();
         match key {
             Key::Right => {
                 let max = self.diff_patch().map_or(0, |patch| patch.max_hscroll(self.side_by_side, width));
                 self.diff_hscroll = (self.diff_hscroll + HSCROLL_STEP).min(max);
             }
-            Key::Left if self.diff_hscroll > 0 => self.diff_hscroll = self.diff_hscroll.saturating_sub(HSCROLL_STEP),
-            Key::Left => self.focus = Focus::Files,
+            Key::Left => self.diff_hscroll = self.diff_hscroll.saturating_sub(HSCROLL_STEP),
+            Key::Char('e') => self.open_diff_row(self.diff_scroll),
             Key::Char('n') => self.find_next(ctx, true),
             Key::Char('N') => self.find_next(ctx, false),
             Key::Char(']') => self.jump_hunk(ctx, true),
@@ -733,9 +734,40 @@ impl Mode {
         }
     }
 
-    // A click on a row: the folder opens or closes, a double click on a file goes to its diff.
+    // Open the file of the diff in the editor at the line of a row of the view. The line is the one
+    // of the file as it is on the disk now: when the diff is of an older commit the file may have
+    // changed since, and the line is only close.
+    fn open_diff_row(&mut self, row: usize) {
+        let (source, path) = match self.diff_target() {
+            Some(key) => key,
+            None => return,
+        };
+        let line = self.diff_patch().and_then(|patch| patch.new_line_at(self.side_by_side, row)).unwrap_or(1);
+
+        // the paths of git have / in them, the editor is told the way Windows writes them
+        let relative = path.replace('/', std::path::MAIN_SEPARATOR_STR);
+        let full = std::env::current_dir().map(|dir| dir.join(&relative)).unwrap_or_else(|_| relative.into());
+        self.notice = if !full.exists() {
+            format!("{} is not in the working tree (deleted or renamed)", path)
+        } else if !open_in_editor(&full, line) {
+            "could not start zed, is it on the PATH?".to_owned()
+        } else if source.is_worktree() {
+            format!("opened {}:{} in zed", path, line)
+        } else {
+            format!("opened {}:{} in zed (the file may have changed since this commit)", path, line)
+        };
+    }
+
+    // A click on a row: the folder opens or closes, a double click on a file goes to its diff, a
+    // double click on a row of the diff opens the file in the editor.
     // This is done when the button goes up, as a button that goes up on another cell is a selection.
     fn click_row(&mut self, pane: Focus, row: usize, double: bool) {
+        if pane == Focus::Diff {
+            if double {
+                self.open_diff_row(self.diff_scroll + row);
+            }
+            return;
+        }
         if pane != Focus::Files {
             return;
         }
@@ -1265,14 +1297,13 @@ impl ModeTrait for Mode {
                 (name, left_help, right_help)
             }
             Focus::Files => {
-                let left_help =
-                    "[enter]open folder/read diff [right]open [left]close/back to commits [/]search diff [v]split/unified";
+                let left_help = "[enter]open folder/read diff [right]open folder [left]close folder [e]open in zed [/]search diff [v]split/unified";
                 let right_help = "[tab/shift+tab]switch pane [arrows]move";
                 (name, left_help, right_help)
             }
             Focus::Diff => {
-                let left_help = "[up/down]scroll [left/right]sideways [pgup/pgdn]page [home/end]top/bottom [/]search [n/N]next/prev match []/[]hunk [}/{]file [v]split/unified";
-                let right_help = "[esc]clear search [left]back to files at the left edge [tab]switch";
+                let left_help = "[up/down]scroll [left/right]sideways [pgup/pgdn]page [home/end]top/bottom [/]search [n/N]next/prev match []/[]hunk [}/{]file [e]open in zed [v]split/unified";
+                let right_help = "[esc]clear search [double click]open in zed [tab]switch";
                 (name, left_help, right_help)
             }
         }

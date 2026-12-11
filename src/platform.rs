@@ -128,6 +128,28 @@ pub fn set_clipboard_text(_text: &str) -> bool {
     false
 }
 
+/// Open `path` at `line` in the Zed editor, through its command line tool. Zed puts the file in
+/// the window of the project it belongs to when there is one. The tool is not waited for, it
+/// returns at once. False when it could not be started (it is not on the PATH).
+pub fn open_in_editor(path: &std::path::Path, line: u32) -> bool {
+    let mut command = std::process::Command::new("zed");
+    command
+        .arg(format!("{}:{}", path.display(), line))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    // no console window flashing up over the program
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    command.spawn().is_ok()
+}
+
 // ========================================================= UNIX
 
 #[cfg(unix)]
