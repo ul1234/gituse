@@ -59,6 +59,9 @@ pub enum Color {
     DarkMagenta,
     DarkGray,
     White,
+    // dim backgrounds for rows that were added or removed, readable under white text
+    DeepGreen,
+    DeepRed,
 }
 impl Color {
     fn code(&self) -> &str {
@@ -71,6 +74,8 @@ impl Color {
             Self::DarkMagenta => "5",
             Self::DarkGray => "8",
             Self::White => "15",
+            Self::DeepGreen => "22",
+            Self::DeepRed => "52",
         }
     }
 }

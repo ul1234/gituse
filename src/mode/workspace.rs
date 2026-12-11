@@ -151,6 +151,14 @@ pub struct Mode {
     diff_hscroll: usize,
     // true: old and new file side by side, false: one column like "git diff"
     side_by_side: bool,
+    // text searched for in the diff, it stays marked in the code until it is cleared with Esc
+    search: ReadLine,
+    // true while the text is being typed
+    searching: bool,
+    // row of the diff the search started from, Esc goes back to it
+    search_origin: usize,
+    // row of the diff the last jump went to, n and N go on from it
+    search_row: usize,
 
     // text selected with the mouse, painted until the next key or press
     selecting: Option<Selecting>,
@@ -334,6 +342,7 @@ impl Mode {
         if self.diff_shown.as_ref() != Some(&key) {
             self.diff_scroll = 0;
             self.diff_hscroll = 0;
+            self.search_row = 0;
             self.diff_shown = Some(key.clone());
         }
 
@@ -462,8 +471,8 @@ impl Mode {
 
     // The keys that move the cursor visit the files only: when one lands on a folder row, go on to
     // the nearest file in the direction it moved. The cursor never moves against that direction,
-    // so it stays at `before` when no file is left that way. A folder can still get the cursor
-    // with the mouse, to open or close it.
+    // so it stays at `before` when no file is left that way. A folder gets the cursor with the
+    // mouse, or when Left closes the folder of a file.
     fn skip_folders(&mut self, before: usize, available_height: usize) {
         let is_file = |row: &TreeRow| matches!(row.kind, TreeRowKind::File { .. });
         let cursor = self.file_select.cursor;
@@ -482,6 +491,24 @@ impl Mode {
         self.file_select.show_cursor(available_height);
     }
 
+    // The folder row a row is in: the nearest one above it that is less indented.
+    fn parent_folder(&self, index: usize) -> Option<usize> {
+        let depth = self.tree_rows.get(index)?.depth;
+        (0..index).rev().find(|&i| self.tree_rows[i].depth < depth)
+    }
+
+    // Close the folder of the row under the cursor and put the cursor on the folder, as the
+    // file it was on is hidden now.
+    fn close_parent_folder(&mut self, available_height: usize) {
+        if let Some(parent) = self.parent_folder(self.file_select.cursor) {
+            if let TreeRowKind::Dir { path, .. } = self.tree_rows[parent].kind.clone() {
+                self.file_select.cursor = parent;
+                self.file_select.show_cursor(available_height);
+                self.toggle_folder(path);
+            }
+        }
+    }
+
     fn on_key_files(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
         let available_height = Layout::new(ctx.viewport_size).files.inner_height();
         // the toggle actions of the select menu (space, a) are not used here
@@ -497,6 +524,10 @@ impl Mode {
             | (Key::Left, Some(TreeRowKind::Dir { path, collapsed: false })) => self.toggle_folder(path),
             // go and read the diff of the file
             (Key::Enter | Key::Right, Some(TreeRowKind::File { .. })) => self.focus = Focus::Diff,
+            // a file in a folder: close the folder, the cursor goes to it
+            (Key::Left, Some(TreeRowKind::File { .. })) if self.parent_folder(self.file_select.cursor).is_some() => {
+                self.close_parent_folder(available_height)
+            }
             // nothing left to close: give the keys back to the commit list
             (Key::Left, _) => self.focus = Focus::Commits,
             _ => (),
@@ -529,11 +560,73 @@ impl Mode {
             }
             Key::Left if self.diff_hscroll > 0 => self.diff_hscroll = self.diff_hscroll.saturating_sub(HSCROLL_STEP),
             Key::Left => self.focus = Focus::Files,
+            Key::Char('n') => self.find_next(ctx, true),
+            Key::Char('N') => self.find_next(ctx, false),
             _ => (),
         }
 
+        // Esc takes the marks of the search away, and is no "back" then
+        let clears_search = key.is_cancel() && !self.search.input().is_empty();
+        if clears_search {
+            self.search.clear();
+        }
+
         // Left is "back" for the whole program, but here it belongs to the diff
-        ModeStatus { pending_input: key == Key::Left }
+        ModeStatus { pending_input: key == Key::Left || clears_search }
+    }
+
+    // Show the row of the diff at the top of the pane, as far as the last page stays full.
+    fn show_diff_row(&mut self, ctx: &ModeContext, row: usize) {
+        let height = Layout::new(ctx.viewport_size).diff.inner_height();
+        self.diff_scroll = row.min(self.diff_len().saturating_sub(height));
+        self.search_row = row;
+    }
+
+    // Go to the first row from `start` on that has the searched text. False when there is none.
+    fn find_row(&mut self, ctx: &ModeContext, start: usize, forward: bool) -> bool {
+        let row = self.diff_patch().and_then(|patch| patch.find_row(self.side_by_side, self.search.input(), start, forward));
+        if let Some(row) = row {
+            self.show_diff_row(ctx, row);
+        }
+        row.is_some()
+    }
+
+    // n and N: the next or the previous row with the searched text. They go on from the row of
+    // the last jump, or from the top of the pane when that row was scrolled out of it.
+    fn find_next(&mut self, ctx: &ModeContext, forward: bool) {
+        if self.search.input().is_empty() {
+            return;
+        }
+
+        let height = Layout::new(ctx.viewport_size).diff.inner_height();
+        let on_screen = self.search_row >= self.diff_scroll && self.search_row < self.diff_scroll + height;
+        let from = if on_screen { self.search_row } else { self.diff_scroll };
+        let start = match (forward, on_screen) {
+            (true, true) => from + 1,
+            (true, false) => from,
+            // usize::MAX is the last row
+            (false, _) => from.checked_sub(1).unwrap_or(usize::MAX),
+        };
+        if !self.find_row(ctx, start, forward) {
+            self.notice = format!("no match for \"{}\"", self.search.input());
+        }
+    }
+
+    // The keys while the text to search for is typed. Everything but the keys of the mouse is
+    // for the text, so that no letter of it is taken for a command.
+    fn on_key_search(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
+        if key.is_submit() {
+            self.searching = false;
+        } else if key.is_cancel() {
+            self.searching = false;
+            self.search.clear();
+            self.diff_scroll = self.search_origin;
+        } else {
+            // the view goes to the first match from where the search started, as the text grows
+            self.search.on_key(key);
+            self.find_row(ctx, self.search_origin, true);
+        }
+        ModeStatus { pending_input: true }
     }
 
     // The pane under the mouse (the border included).
@@ -857,7 +950,8 @@ impl Mode {
         let name = key.1.rsplit('/').next().unwrap_or(&key.1);
         let view = if self.side_by_side { "split" } else { "unified" };
         let shifted = if self.diff_hscroll > 0 { format!(", col {}", self.diff_hscroll) } else { String::new() };
-        format!("Diff ({}{}): {}  {}", view, shifted, name, key.1)
+        let found = if self.search.input().is_empty() { String::new() } else { format!(", /{}", self.search.input()) };
+        format!("Diff ({}{}{}): {}  {}", view, found, shifted, name, key.1)
     }
 
     // Rows of the right pane: the diff of the file under the tree cursor, or the commit details
@@ -869,8 +963,10 @@ impl Mode {
         };
 
         match self.diff_cache.get(&key) {
-            Some(Ok(patch)) if self.side_by_side => patch.split_lines(self.diff_scroll, height, width, self.diff_hscroll),
-            Some(Ok(patch)) => patch.unified_lines(self.diff_scroll, height, self.diff_hscroll),
+            Some(Ok(patch)) if self.side_by_side => {
+                patch.split_lines(self.diff_scroll, height, width, self.diff_hscroll, self.search.input())
+            }
+            Some(Ok(patch)) => patch.unified_lines(self.diff_scroll, height, self.diff_hscroll, self.search.input()),
             Some(Err(error)) => error_lines(error).collect(),
             None => vec![Line::plain(Color::DarkYellow, "loading...")],
         }
@@ -1001,6 +1097,20 @@ impl ModeTrait for Mode {
         }
         self.notice.clear();
 
+        // the text to search for is being typed
+        if self.searching && !matches!(key, Key::Mouse(_)) {
+            return self.on_key_search(ctx, key);
+        }
+
+        // / starts a search in the diff, from the tree or from the diff itself
+        if key == Key::Char('/') && matches!(self.focus, Focus::Files | Focus::Diff) {
+            self.focus = Focus::Diff;
+            self.searching = true;
+            self.search.clear();
+            self.search_origin = self.diff_scroll;
+            return ModeStatus { pending_input: false };
+        }
+
         // Tab moves the keys on to the next pane clockwise (files, diff, commits), Shift+Tab
         // counterclockwise, unless the filter text is being typed
         if matches!(key, Key::Tab | Key::BackTab) && !self.filter.has_focus() {
@@ -1017,6 +1127,7 @@ impl ModeTrait for Mode {
             self.side_by_side = !self.side_by_side;
             self.diff_scroll = 0;
             self.diff_hscroll = 0;
+            self.search_row = 0;
             return ModeStatus { pending_input: false };
         }
 
@@ -1109,6 +1220,10 @@ impl ModeTrait for Mode {
             State::Waiting(WaitOperation::Push) => "push",
         };
 
+        if self.searching {
+            return ("search", self.search.input(), "[enter]keep [esc]cancel");
+        }
+
         // what the mouse did is shown in place of the help until the next key
         if !self.notice.is_empty() {
             return (name, &self.notice, "");
@@ -1121,13 +1236,14 @@ impl ModeTrait for Mode {
                 (name, left_help, right_help)
             }
             Focus::Files => {
-                let left_help = "[enter]open folder/read diff [right]open [left]close/back to commits [v]split/unified";
+                let left_help =
+                    "[enter]open folder/read diff [right]open [left]close/back to commits [/]search diff [v]split/unified";
                 let right_help = "[tab/shift+tab]switch pane [arrows]move";
                 (name, left_help, right_help)
             }
             Focus::Diff => {
-                let left_help = "[up/down]scroll [left/right]sideways [pgup/pgdn]page [home/end]top/bottom [v]split/unified";
-                let right_help = "[left]back to files at the left edge [tab]switch";
+                let left_help = "[up/down]scroll [left/right]sideways [pgup/pgdn]page [home/end]top/bottom [/]search [n/N]next/prev [v]split/unified";
+                let right_help = "[esc]clear search [left]back to files at the left edge [tab]switch";
                 (name, left_help, right_help)
             }
         }
