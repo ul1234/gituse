@@ -65,6 +65,14 @@ pub enum Color {
     // the same, stronger: the words that were edited in a line that was added or removed
     StrongGreen,
     StrongRed,
+    // the colors of the pieces of code (see `mode::syntax`), light enough for the dim backgrounds
+    SyntaxKeyword,
+    SyntaxType,
+    SyntaxString,
+    SyntaxComment,
+    SyntaxNumber,
+    SyntaxPreproc,
+    SyntaxFunction,
 }
 impl Color {
     fn code(&self) -> &str {
@@ -81,6 +89,13 @@ impl Color {
             Self::DeepRed => "52",
             Self::StrongGreen => "28",
             Self::StrongRed => "88",
+            Self::SyntaxKeyword => "177",
+            Self::SyntaxType => "80",
+            Self::SyntaxString => "180",
+            Self::SyntaxComment => "246",
+            Self::SyntaxNumber => "215",
+            Self::SyntaxPreproc => "111",
+            Self::SyntaxFunction => "229",
         }
     }
 }

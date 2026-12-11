@@ -1,7 +1,10 @@
 use std::{ops::Range, sync::OnceLock};
 
 use crate::{
-    mode::word_diff::pair_lines,
+    mode::{
+        syntax::{self, Highlighter, Token},
+        word_diff::pair_lines,
+    },
     ui::{char_width, shown_char, text_width, Color, Line, Span},
 };
 
@@ -53,14 +56,37 @@ impl DiffKind {
     }
 }
 
+/// What is known of a piece of code that changes how it is drawn.
+#[derive(Clone, Debug, Default)]
+pub struct Decor {
+    // the parts (byte ranges of the text) that were edited, for a line that has a partner
+    pub marks: Vec<Range<usize>>,
+    // the parts that are a comment, a string, a keyword and so on
+    pub tokens: Vec<Token>,
+}
+impl Decor {
+    // The same for the text without its first `dropped` bytes, with `pad` bytes put in front.
+    fn shifted(&self, dropped: usize, pad: usize) -> Self {
+        let shift = |range: &Range<usize>| (range.start.max(dropped) - dropped + pad)..(range.end - dropped + pad);
+        Self {
+            marks: self.marks.iter().filter(|mark| mark.end > dropped).map(shift).collect(),
+            tokens: self
+                .tokens
+                .iter()
+                .filter(|(range, _)| range.end > dropped)
+                .map(|(range, class)| (shift(range), *class))
+                .collect(),
+        }
+    }
+}
+
 /// One row of the diff of a file. `text` is ready to draw: tabs are expanded, no line end, and
 /// the +/- or space in front of added, removed and context rows is left out, `kind` says it.
 #[derive(Clone, Debug)]
 pub struct DiffLine {
     pub kind: DiffKind,
     pub text: String,
-    // the parts of `text` (byte ranges) that were edited, for a line that has a partner
-    pub marks: Vec<Range<usize>>,
+    pub decor: Decor,
     // the row of the diff that has the line this one is an edit of: a removed line and an added
     // line that are alike, with some words changed
     pub partner: Option<usize>,
@@ -70,7 +96,7 @@ pub struct DiffLine {
 }
 impl DiffLine {
     fn new(kind: DiffKind, text: String) -> Self {
-        Self { kind, text, marks: Vec::new(), partner: None, old_no: 0, new_no: 0 }
+        Self { kind, text, decor: Decor::default(), partner: None, old_no: 0, new_no: 0 }
     }
 }
 
@@ -82,8 +108,7 @@ pub struct SplitCell {
     pub kind: DiffKind,
     // the code, without the +/- of the unified view
     pub text: String,
-    // the edited parts of `text`, see `DiffLine`
-    pub marks: Vec<Range<usize>>,
+    pub decor: Decor,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +153,45 @@ impl Patch {
             unified.iter().filter(|line| line.kind == DiffKind::Hunk).map(|line| text_width(&line.text)).max().unwrap_or(0);
         let max_no = unified.iter().map(|line| line.old_no.max(line.new_no)).max().unwrap_or(0);
         Self { unified, split: OnceLock::new(), max_code_width, max_hunk_width, number_width: max_no.to_string().len() }
+    }
+
+    /// Mark the pieces of code of the file `path` that are comments, strings, keywords and so on,
+    /// when its language is known. The old file and the new file are read each as one piece of
+    /// code: a context line is part of both, a removed line only of the old one, an added line
+    /// only of the new one. Each hunk starts afresh, as what comes before it is not known.
+    pub fn highlight(&mut self, path: &str) {
+        if syntax::language_of(path).is_none() {
+            return;
+        }
+
+        let (mut old, mut new) = (Highlighter::default(), Highlighter::default());
+        let mut at_hunk_start = true;
+        for line in self.unified.iter_mut() {
+            match line.kind {
+                DiffKind::Hunk => at_hunk_start = true,
+                DiffKind::Note => (),
+                kind => {
+                    if at_hunk_start {
+                        at_hunk_start = false;
+                        let start = if syntax::starts_in_comment(&line.text) {
+                            Highlighter::in_comment()
+                        } else {
+                            Highlighter::default()
+                        };
+                        (old, new) = (start.clone(), start);
+                    }
+                    match kind {
+                        DiffKind::Removed => line.decor.tokens = old.line(&line.text),
+                        DiffKind::Added => line.decor.tokens = new.line(&line.text),
+                        // both files have it: the old reading goes on, only the new one is kept
+                        _ => {
+                            old.line(&line.text);
+                            line.decor.tokens = new.line(&line.text);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The side by side view, made on the first call.
@@ -177,13 +241,13 @@ impl Patch {
         let query = lowered(query);
         let mut lines = Vec::new();
         for line in self.unified.iter().skip(scroll).take(height) {
-            let (text, marks) = scrolled_text(line.kind, &line.text, &line.marks, hscroll);
+            let (text, decor) = scrolled_text(line.kind, &line.text, &line.decor, hscroll);
             let mut spans = Vec::new();
             // a header or a note has no line number, it starts at the left edge
             if matches!(line.kind, DiffKind::Added | DiffKind::Removed | DiffKind::Context) {
                 spans.push(Span::new(Color::DarkGray, self.unified_numbers(line)));
             }
-            spans.extend(code_spans(&text, line.kind.color(), None, line.kind.emphasis_bg(), &marks, &query));
+            spans.extend(code_spans(&text, line.kind.color(), None, line.kind.emphasis_bg(), &decor, &query));
             lines.push(Line::new(line.kind.row_bg().unwrap_or(Color::Black), spans));
         }
         lines
@@ -201,8 +265,8 @@ impl Patch {
         for row in view.rows.iter().skip(scroll).take(height) {
             let line = match row {
                 SplitRow::Full(kind, text) => {
-                    let (text, _) = scrolled_text(*kind, text, &[], hscroll);
-                    Line::new(Color::Black, code_spans(&text, kind.color(), None, None, &[], &query))
+                    let (text, _) = scrolled_text(*kind, text, &Decor::default(), hscroll);
+                    Line::new(Color::Black, code_spans(&text, kind.color(), None, None, &Decor::default(), &query))
                 }
                 SplitRow::Pair(old, new) => {
                     let mut spans = view.cell_spans(old, left_w, hscroll, &query);
@@ -275,10 +339,10 @@ impl SplitView {
             Some(cell) => {
                 let bg = cell.kind.row_bg();
                 let number = fit(&format!("{:>w$} ", cell.no, w = self.number_width), width.min(gutter));
-                let (code, marks) = skip_cells_marked(&cell.text, hscroll, &cell.marks);
+                let (code, decor) = skip_cells_decor(&cell.text, hscroll, &cell.decor);
                 let code = fit(&code, width.saturating_sub(gutter));
                 let mut spans = vec![Span::with_bg(Color::DarkGray, bg, number)];
-                spans.extend(code_spans(&code, cell.kind.color(), bg, cell.kind.emphasis_bg(), &marks, query));
+                spans.extend(code_spans(&code, cell.kind.color(), bg, cell.kind.emphasis_bg(), &decor, query));
                 spans
             }
             None => vec![Span::new(Color::White, fit("", width))],
@@ -303,39 +367,42 @@ fn has(text: &str, query: &[char]) -> bool {
     lowered(text).windows(query.len()).any(|window| window == query)
 }
 
-// The text of a row after the code was scrolled `hscroll` cells to the left, with its marks moved
+// The text of a row after the code was scrolled `hscroll` cells to the left, with its decor moved
 // along. A hunk header moves with the code, a note stays where it is.
-fn scrolled_text(kind: DiffKind, text: &str, marks: &[Range<usize>], hscroll: usize) -> (String, Vec<Range<usize>>) {
+fn scrolled_text(kind: DiffKind, text: &str, decor: &Decor, hscroll: usize) -> (String, Decor) {
     if kind == DiffKind::Note {
-        (text.to_owned(), Vec::new())
+        (text.to_owned(), Decor::default())
     } else {
-        skip_cells_marked(text, hscroll, marks)
+        skip_cells_decor(text, hscroll, decor)
     }
 }
 
-// `text` as spans of color `fg` on `bg`. The edited parts (`marks`, byte ranges of `text`) are on
-// the `emphasis` color, when there is one. The parts that match the lowercased `query` have the
-// color of the search, which wins over the other. Nothing to show makes one span.
-fn code_spans(
-    text: &str,
-    fg: Color,
-    bg: Option<Color>,
-    emphasis: Option<Color>,
-    marks: &[Range<usize>],
-    query: &[char],
-) -> Vec<Span> {
-    let marks = if emphasis.is_some() { marks } else { &[] };
-    // no edit and no search is the usual case, and it needs no look at the chars
-    if marks.is_empty() && query.is_empty() {
+// `text` as spans of color `fg` on `bg`. The edited parts (the marks of `decor`) are on the
+// `emphasis` color, when there is one. The tokens of `decor` have the color of their class. The
+// parts that match the lowercased `query` have the color of the search, which wins over the other.
+// Nothing to show makes one span.
+fn code_spans(text: &str, fg: Color, bg: Option<Color>, emphasis: Option<Color>, decor: &Decor, query: &[char]) -> Vec<Span> {
+    let marks = if emphasis.is_some() { decor.marks.as_slice() } else { &[] };
+    // no edit, no token and no search is the usual case for a plain file, and it needs no look at the chars
+    if marks.is_empty() && decor.tokens.is_empty() && query.is_empty() {
         return vec![Span::with_bg(fg, bg, text)];
     }
 
-    // how each char is shown: 0 as the row is, 1 edited, 2 found by the search
+    // how each char is shown: 0 as the row is, 1 edited, 2 found by the search; and the class of
+    // the piece of code it is in
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut style = vec![0u8; chars.len()];
+    let mut class = vec![None; chars.len()];
     for (k, (byte, _)) in chars.iter().enumerate() {
         if marks.iter().any(|mark| mark.contains(byte)) {
             style[k] = 1;
+        }
+    }
+    for (range, token_class) in &decor.tokens {
+        for (k, (byte, _)) in chars.iter().enumerate() {
+            if range.contains(byte) {
+                class[k] = Some(*token_class);
+            }
         }
     }
     if !query.is_empty() {
@@ -355,11 +422,13 @@ fn code_spans(
     let mut spans = Vec::new();
     let mut start = 0;
     while start < chars.len() {
-        let end = start + style[start..].iter().take_while(|&&same| same == style[start]).count();
+        let same = |k: usize| style[k] == style[start] && class[k] == class[start];
+        let end = (start..chars.len()).find(|&k| !same(k)).unwrap_or(chars.len());
         let (from, to) = (chars[start].0, chars.get(end).map_or(text.len(), |next| next.0));
+        let token_fg = class[start].map_or(fg, |class| class.color());
         let (run_fg, run_bg) = match style[start] {
-            0 => (fg, bg),
-            1 => (fg, emphasis),
+            0 => (token_fg, bg),
+            1 => (token_fg, emphasis),
             _ => (Color::Black, Some(MATCH_BG)),
         };
         spans.push(Span::with_bg(run_fg, run_bg, &text[from..to]));
@@ -378,9 +447,9 @@ fn side_widths(width: usize) -> (usize, usize) {
     (left, width.saturating_sub(1) - left)
 }
 
-// `text` without its first `cells` cells, with the byte ranges `marks` of it moved along. A wide
-// char cut in the middle is replaced by a space, so the rest keeps its place.
-fn skip_cells_marked(text: &str, cells: usize, marks: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+// `text` without its first `cells` cells, with its `decor` moved along. A wide char cut in the
+// middle is replaced by a space, so the rest keeps its place.
+fn skip_cells_decor(text: &str, cells: usize, decor: &Decor) -> (String, Decor) {
     let mut skipped = 0;
     let mut chars = text.chars();
     while skipped < cells {
@@ -394,11 +463,7 @@ fn skip_cells_marked(text: &str, cells: usize, marks: &[Range<usize>]) -> (Strin
 
     let mut out = " ".repeat(pad);
     out.push_str(chars.as_str());
-    let marks = marks
-        .iter()
-        .filter(|mark| mark.end > dropped)
-        .map(|mark| (mark.start.max(dropped) - dropped + pad)..(mark.end - dropped + pad));
-    (out, marks.collect())
+    (out, decor.shifted(dropped, pad))
 }
 
 // Clip `text` to `width` cells, or pad it with spaces up to that. A control char counts as one
@@ -423,7 +488,7 @@ fn fit(text: &str, width: usize) -> String {
 // have no partner are set against each other in order.
 fn build_split(lines: &[DiffLine]) -> Vec<SplitRow> {
     fn cell(no: u32, line: &DiffLine) -> SplitCell {
-        SplitCell { no, kind: line.kind, text: line.text.clone(), marks: line.marks.clone() }
+        SplitCell { no, kind: line.kind, text: line.text.clone(), decor: line.decor.clone() }
     }
 
     // the cells of a change are kept with the row of the unified view they come from
@@ -504,10 +569,10 @@ fn mark_edits(lines: &mut [DiffLine]) {
                 lines[removed_end + plus].partner = Some(at + minus);
             }
             for (line, marks) in lines[at..removed_end].iter_mut().zip(paired.minus_marks) {
-                line.marks = marks;
+                line.decor.marks = marks;
             }
             for (line, marks) in lines[removed_end..added_end].iter_mut().zip(paired.plus_marks) {
-                line.marks = marks;
+                line.decor.marks = marks;
             }
         }
         at = added_end.max(at + 1);
@@ -661,10 +726,10 @@ mod tests {
 
     #[test]
     fn code_scrolls_to_the_left() {
-        assert_eq!(skip_cells_marked("abcdef", 2, &[]).0, "cdef");
-        assert_eq!(skip_cells_marked("ab", 5, &[]).0, "");
+        assert_eq!(skip_cells_decor("abcdef", 2, &Decor::default()).0, "cdef");
+        assert_eq!(skip_cells_decor("ab", 5, &Decor::default()).0, "");
         // the wide char is cut in half: its second cell becomes a space
-        assert_eq!(skip_cells_marked("\u{4e2d}x", 1, &[]).0, " x");
+        assert_eq!(skip_cells_decor("\u{4e2d}x", 1, &Decor::default()).0, " x");
 
         let patch = parse_diff("@@ -1 +1 @@\n+abcdef\n");
         let row = |line: &Line| line.spans.iter().map(|s| s.text.as_str()).collect::<String>();
@@ -793,6 +858,44 @@ mod tests {
         // the split view has the same numbers, one on each side
         let SplitRow::Pair(Some(old), Some(new)) = &patch.split_view().rows[3] else { panic!("not a pair") };
         assert_eq!((old.no, new.no), (10, 12));
+    }
+
+    #[test]
+    fn code_has_the_colors_of_its_pieces() {
+        let mut patch = parse_diff("@@ -1,2 +1,2 @@\n int x = \"s\";\n-  // old\n+  // new\n");
+        patch.highlight("dir/file.c");
+        let rows = patch.unified_lines(0, 10, 0, "");
+        let colored = |row: usize, color: Color| -> Vec<String> {
+            rows[row].spans.iter().filter(|s| s.fg == color).map(|s| s.text.clone()).collect()
+        };
+        assert_eq!(colored(1, Color::SyntaxType), ["int"]);
+        assert_eq!(colored(1, Color::SyntaxString), ["\"s\""]);
+        // the edited word is a piece of its own, in the same color
+        assert_eq!(colored(2, Color::SyntaxComment).concat(), "// old");
+        assert_eq!(colored(3, Color::SyntaxComment).concat(), "// new");
+
+        // moved along when the code is scrolled sideways
+        let rows = patch.unified_lines(0, 10, 4, "");
+        assert_eq!(rows[1].spans.iter().filter(|s| s.fg == Color::SyntaxString).count(), 1);
+        assert_eq!(rows[1].spans.iter().filter(|s| s.fg == Color::SyntaxType).count(), 0);
+
+        // a file that is not code stays plain
+        let mut plain = parse_diff("@@ -1 +1 @@\n int x;\n");
+        plain.highlight("notes.txt");
+        assert!(plain.unified[1].decor.tokens.is_empty());
+    }
+
+    #[test]
+    fn a_hunk_can_start_in_a_comment_and_the_old_file_is_read_apart() {
+        let mut patch = parse_diff("@@ -4,3 +4,3 @@\n */\n-int a; /* open\n+int b;\n still open\n");
+        patch.highlight("x.h");
+        let tokens = |row: usize| patch.unified[row].decor.tokens.clone();
+        assert_eq!(tokens(1), [(0..2, syntax::Class::Comment)]);
+        // the old file has an open comment after its removed line, the new file has not
+        assert!(tokens(2).iter().any(|(_, class)| *class == syntax::Class::Type));
+        assert!(tokens(3).iter().any(|(_, class)| *class == syntax::Class::Type));
+        // the line both files have is plain for the new file, which closed nothing: it is code
+        assert!(tokens(4).iter().all(|(_, class)| *class != syntax::Class::Comment));
     }
 
     #[test]

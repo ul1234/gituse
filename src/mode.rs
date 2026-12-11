@@ -14,6 +14,7 @@ pub mod selection;
 pub mod stash;
 pub mod stash_details;
 pub mod status;
+pub mod syntax;
 pub mod tags;
 pub mod word_diff;
 pub mod workspace;

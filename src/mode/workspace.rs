@@ -356,7 +356,11 @@ impl Mode {
             );
             let ctx = ctx.clone();
             thread::spawn(move || {
-                let result = ctx.backend.file_diff(&key.0, &key.1, untracked).map(|text| parse_diff(&text));
+                let result = ctx.backend.file_diff(&key.0, &key.1, untracked).map(|text| {
+                    let mut patch = parse_diff(&text);
+                    patch.highlight(&key.1);
+                    patch
+                });
                 ctx.event_sender.send_response(ModeResponse::Workspace(Response::Diff(key, result)));
             });
         }
