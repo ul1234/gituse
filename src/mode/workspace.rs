@@ -665,10 +665,11 @@ impl Mode {
         ModeStatus { pending_input: true }
     }
 
-    // Do something that only changes the header, and say that no key is waited for.
+    // Do something that only changes the header. The key is taken: the program must not also
+    // act on it, b would take it to the branches.
     fn act(&mut self, action: impl FnOnce(&mut Self)) -> ModeStatus {
         action(self);
-        ModeStatus { pending_input: false }
+        ModeStatus { pending_input: true }
     }
 
     // The pane under the mouse (the border included).
