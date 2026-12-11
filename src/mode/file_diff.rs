@@ -119,37 +119,27 @@ impl Patch {
     /// How many cells the code can be scrolled to the right in a pane `width` cells wide: up to
     /// the point where the longest line ends at the right edge.
     pub fn max_hscroll(&self, split: bool, width: usize) -> usize {
-        let visible = if split {
-            side_widths(width).0.saturating_sub(self.split_view().number_width + 1)
-        } else {
-            width.saturating_sub(1)
-        };
+        let visible = if split { side_widths(width).0.saturating_sub(self.split_view().number_width + 1) } else { width };
         let code = self.max_code_width.saturating_sub(visible);
         // a hunk header takes the whole width
         let hunk = self.max_hunk_width.saturating_sub(width);
         code.max(hunk)
     }
 
-    /// Rows of the unified view. The code is shifted `hscroll` cells to the left, the +/- in
-    /// front of it stays. The text that matches `query` stands out.
+    /// Rows of the unified view. The code is shifted `hscroll` cells to the left. The +/- of the
+    /// diff is not shown, the color of the row says it. The text that matches `query` stands out.
     pub fn unified_lines(&self, scroll: usize, height: usize, hscroll: usize, query: &str) -> Vec<Line> {
         let query = lowered(query);
         let mut lines = Vec::new();
         for line in self.unified.iter().skip(scroll).take(height) {
-            let (prefix, code) = match line.kind {
-                DiffKind::Added | DiffKind::Removed | DiffKind::Context => {
-                    line.text.split_at(line.text.chars().next().map_or(0, char::len_utf8))
-                }
+            let code = match line.kind {
+                DiffKind::Added | DiffKind::Removed | DiffKind::Context => line.text.get(1..).unwrap_or(""),
                 // a header has no +/- in front, and a note stays where it is
-                DiffKind::Hunk | DiffKind::Note => ("", line.text.as_str()),
+                DiffKind::Hunk | DiffKind::Note => line.text.as_str(),
             };
             let code = if line.kind == DiffKind::Note { code.to_owned() } else { skip_cells(code, hscroll) };
 
-            let mut spans = Vec::new();
-            if !prefix.is_empty() {
-                spans.push(Span::new(line.kind.color(), prefix));
-            }
-            spans.extend(code_spans(&code, line.kind.color(), None, &query));
+            let spans = code_spans(&code, line.kind.color(), None, &query);
             lines.push(Line::new(line.kind.row_bg().unwrap_or(Color::Black), spans));
         }
         lines
@@ -512,7 +502,7 @@ mod tests {
 
         let patch = parse_diff("@@ -1 +1 @@\n+abcdef\n");
         let row = |line: &Line| line.spans.iter().map(|s| s.text.as_str()).collect::<String>();
-        assert_eq!(row(&patch.unified_lines(0, 5, 2, "")[1]), "+cdef");
+        assert_eq!(row(&patch.unified_lines(0, 5, 2, "")[1]), "cdef");
         assert_eq!(row(&patch.unified_lines(0, 5, 2, "")[0]), " -1 +1 @@");
         let split = patch.split_lines(0, 5, 21, 2, "");
         assert!(split[1].spans.iter().any(|s| s.text.starts_with("cdef")));
@@ -579,7 +569,7 @@ mod tests {
         let marked: Vec<&str> = line.spans.iter().filter(|s| s.bg.is_some()).map(|s| s.text.as_str()).collect();
         assert_eq!(marked, ["Foo", "foo"]);
         let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(text, "+a Foo b foo");
+        assert_eq!(text, "a Foo b foo");
     }
 
     #[test]
