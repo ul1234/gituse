@@ -223,7 +223,7 @@ impl Patch {
     // Cells of the line numbers in front of a row of the unified view, and of a hunk header in
     // both views: the number in the old file, a space, the number in the new file, a space.
     fn numbers_width(&self) -> usize {
-        2 * self.number_width + 2
+        numbers_width_of(self.number_width)
     }
 
     /// Number of rows of the unified or of the side by side view.
@@ -237,7 +237,7 @@ impl Patch {
 
     /// Rows of the unified view. The code is shifted `hscroll` cells to the left. The color of the
     /// row says if it was added or removed. The text that matches `query` stands out.
-    pub fn unified_lines(&self, scroll: usize, height: usize, hscroll: usize, query: &str) -> Vec<Line> {
+    pub fn unified_lines(&self, scroll: usize, height: usize, width: usize, hscroll: usize, query: &str) -> Vec<Line> {
         let query = lowered(query);
         let mut lines = Vec::new();
         for line in self.unified.iter().skip(scroll).take(height) {
@@ -248,6 +248,9 @@ impl Patch {
                 spans.push(Span::new(Color::DarkGray, numbers_text(line.old_no, line.new_no, self.number_width)));
             }
             spans.extend(code_spans(&text, line.kind.color(), None, line.kind.emphasis_bg(), &decor, &query));
+            if line.kind == DiffKind::Hunk {
+                spans.extend(rule_after(self.numbers_width() + text_width(&text), width));
+            }
             lines.push(Line::new(line.kind.row_bg().unwrap_or(Color::Black), spans));
         }
         lines
@@ -271,6 +274,9 @@ impl Patch {
                         spans.push(Span::new(Color::DarkGray, numbers_text(*old_no, *new_no, view.number_width)));
                     }
                     spans.extend(code_spans(&text, kind.color(), None, None, &decor, &query));
+                    if *kind == DiffKind::Hunk {
+                        spans.extend(rule_after(numbers_width_of(view.number_width) + text_width(&text), width));
+                    }
                     Line::new(kind.row_bg().unwrap_or(Color::Black), spans)
                 }
                 SplitRow::Pair(old, new) => {
@@ -370,6 +376,18 @@ fn has(text: &str, query: &[char]) -> bool {
         return text.as_bytes().windows(query.len()).any(same);
     }
     lowered(text).windows(query.len()).any(|window| window == query)
+}
+
+// Cells of the two line numbers of `digits` digits and the spaces after them.
+fn numbers_width_of(digits: usize) -> usize {
+    2 * digits + 2
+}
+
+// The rest of a hunk header row after `used` cells: a gap and a line to the right edge of a pane
+// `width` cells wide, so that the hunks stand apart from one another.
+fn rule_after(used: usize, width: usize) -> Option<Span> {
+    let rule = width.checked_sub(used + 1).filter(|&cells| cells > 0)?;
+    Some(Span::new(Color::DarkGray, format!(" {}", "\u{2500}".repeat(rule))))
 }
 
 // The line numbers in front of a row, each `width` digits wide and blank when it is 0.
@@ -757,9 +775,12 @@ mod tests {
         let patch = parse_diff("@@ -1 +1 @@ fn name_of_a_function()\n+abcdef\n");
         let row = |line: &Line| line.spans.iter().map(|s| s.text.as_str()).collect::<String>();
         // the numbers (none in the old file, 1 in the new one) stay where they are
-        assert_eq!(row(&patch.unified_lines(0, 5, 2, "")[1]), "  1 cdef");
+        assert_eq!(row(&patch.unified_lines(0, 5, 80, 2, "")[1]), "  1 cdef");
         // the name of the function in the header moves with the code
-        assert_eq!(row(&patch.unified_lines(0, 5, 2, "")[0]), "1 1  name_of_a_function()");
+        assert_eq!(
+            row(&patch.unified_lines(0, 5, 30, 2, "")[0]),
+            "1 1  name_of_a_function() \u{2500}\u{2500}\u{2500}\u{2500}"
+        );
         let split = patch.split_lines(0, 5, 21, 2, "");
         assert!(split[1].spans.iter().any(|s| s.text.starts_with("cdef")));
         // the longest code is 6 cells, and the 4 cells of the numbers are no room for it; the
@@ -779,7 +800,7 @@ mod tests {
 +new
 ",
         );
-        let unified = patch.unified_lines(0, 10, 0, "");
+        let unified = patch.unified_lines(0, 10, 80, 0, "");
         let bgs: Vec<_> = unified.iter().map(|line| line.bg).collect();
         // the header is a band, the lines that did not change have no color
         assert_eq!(bgs, [Color::Band, Color::Black, Color::DeepRed, Color::DeepGreen]);
@@ -823,7 +844,7 @@ mod tests {
 +a Foo b foo
 ",
         );
-        let line = &patch.unified_lines(0, 5, 0, "FOO")[1];
+        let line = &patch.unified_lines(0, 5, 80, 0, "FOO")[1];
         let marked: Vec<&str> = line.spans.iter().filter(|s| s.bg.is_some()).map(|s| s.text.as_str()).collect();
         assert_eq!(marked, ["Foo", "foo"]);
         let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
@@ -833,7 +854,7 @@ mod tests {
     #[test]
     fn edited_words_are_on_a_stronger_background() {
         let patch = parse_diff("@@ -1 +1 @@\n-int a = get_total(x);\n+int a = get_sum(x);\n");
-        let unified = patch.unified_lines(0, 10, 0, "");
+        let unified = patch.unified_lines(0, 10, 80, 0, "");
         let strong = |line: &Line, color: Color| -> Vec<String> {
             line.spans.iter().filter(|s| s.bg == Some(color)).map(|s| s.text.clone()).collect()
         };
@@ -841,9 +862,9 @@ mod tests {
         assert_eq!(strong(&unified[2], Color::StrongGreen), ["get_sum"]);
 
         // moved along with the code when it is scrolled sideways
-        let unified = patch.unified_lines(0, 10, 4, "");
+        let unified = patch.unified_lines(0, 10, 80, 4, "");
         assert_eq!(strong(&unified[1], Color::StrongRed), ["get_total"]);
-        let unified = patch.unified_lines(0, 10, 12, "");
+        let unified = patch.unified_lines(0, 10, 80, 12, "");
         assert_eq!(strong(&unified[1], Color::StrongRed), ["total"]);
     }
 
@@ -879,9 +900,12 @@ mod tests {
     fn unified_rows_have_the_line_numbers_of_both_files() {
         let patch = parse_diff("@@ -8,3 +10,3 @@\n a\n-b\n+c\n d\n");
         let row = |line: &Line| line.spans.iter().map(|s| s.text.as_str()).collect::<String>();
-        let rows: Vec<String> = patch.unified_lines(0, 10, 0, "").iter().map(row).collect();
-        // the header has the numbers of the first line
-        assert_eq!(rows, [" 8 10 ", " 8 10 a", " 9    b", "   11 c", "10 12 d"]);
+        let rows: Vec<String> = patch.unified_lines(0, 10, 80, 0, "").iter().map(row).collect();
+        // the header has the numbers of the first line, and a line to the edge of the pane that
+        // sets the hunk apart from the one before it
+        assert!(rows[0].starts_with(" 8 10  \u{2500}"));
+        assert_eq!(rows[0].chars().count(), 80);
+        assert_eq!(rows[1..], [" 8 10 a", " 9    b", "   11 c", "10 12 d"]);
         // the split view has the same numbers, one on each side
         let SplitRow::Pair(Some(old), Some(new)) = &patch.split_view().rows[3] else { panic!("not a pair") };
         assert_eq!((old.no, new.no), (10, 12));
@@ -891,7 +915,7 @@ mod tests {
     fn code_has_the_colors_of_its_pieces() {
         let mut patch = parse_diff("@@ -1,2 +1,2 @@\n int x = \"s\";\n-  // old\n+  // new\n");
         patch.highlight("dir/file.c");
-        let rows = patch.unified_lines(0, 10, 0, "");
+        let rows = patch.unified_lines(0, 10, 80, 0, "");
         let colored = |row: usize, color: Color| -> Vec<String> {
             rows[row].spans.iter().filter(|s| s.fg == color).map(|s| s.text.clone()).collect()
         };
@@ -902,7 +926,7 @@ mod tests {
         assert_eq!(colored(3, Color::SyntaxComment).concat(), "// new");
 
         // moved along when the code is scrolled sideways
-        let rows = patch.unified_lines(0, 10, 4, "");
+        let rows = patch.unified_lines(0, 10, 80, 4, "");
         assert_eq!(rows[1].spans.iter().filter(|s| s.fg == Color::SyntaxString).count(), 1);
         assert_eq!(rows[1].spans.iter().filter(|s| s.fg == Color::SyntaxType).count(), 0);
 
@@ -936,8 +960,12 @@ mod tests {
         // the numbers are still used for the rows below it
         assert_eq!(patch.unified[1].old_no, 64);
         assert_eq!(patch.unified[1].new_no, 69);
-        let rows = patch.unified_lines(0, 5, 0, "");
+        let rows = patch.unified_lines(0, 5, 80, 0, "");
         assert_eq!(rows[0].bg, Color::Band);
+        // the split view has the line too, and the row fills the pane
+        let split = patch.split_lines(0, 5, 40, 0, "");
+        let cells: usize = split[0].spans.iter().map(|s| text_width(&s.text)).sum();
+        assert_eq!(cells, 40);
         // the numbers of the first line are in front of it, as in the rows
         assert_eq!(rows[0].spans[0].text, "64 69 ");
         assert_eq!(rows[2].spans[0].text, "80 85 ");

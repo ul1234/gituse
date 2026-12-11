@@ -997,7 +997,7 @@ impl Mode {
             Some(Ok(patch)) if self.side_by_side => {
                 patch.split_lines(self.diff_scroll, height, width, self.diff_hscroll, self.search.input())
             }
-            Some(Ok(patch)) => patch.unified_lines(self.diff_scroll, height, self.diff_hscroll, self.search.input()),
+            Some(Ok(patch)) => patch.unified_lines(self.diff_scroll, height, width, self.diff_hscroll, self.search.input()),
             Some(Err(error)) => error_lines(error).collect(),
             None => vec![Line::plain(Color::DarkYellow, "loading...")],
         }
