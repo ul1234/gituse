@@ -118,9 +118,8 @@ pub struct SplitCell {
 
 #[derive(Clone, Debug)]
 pub enum SplitRow {
-    // a row over the full width: hunk header or note; the line numbers are those of the hunk
-    // header (old and new, 0 for none) and are 0 for a note
-    Full(DiffKind, String, Decor, (u32, u32)),
+    // a row over the full width: hunk header, line or note
+    Full(DiffKind, String, Decor),
     // old side and new side, None where the other side has a line the first one has not
     Pair(Option<SplitCell>, Option<SplitCell>),
 }
@@ -272,11 +271,12 @@ impl Patch {
         for row in view.rows.iter().skip(scroll).take(height) {
             let line = match row {
                 SplitRow::Full(DiffKind::Rule, ..) => rule_line(width),
-                SplitRow::Full(kind, text, decor, (old_no, new_no)) => {
+                SplitRow::Full(kind, text, decor) => {
                     let (text, decor) = scrolled_text(*kind, text, decor, hscroll);
                     let mut spans = Vec::new();
+                    // the name in a hunk header starts where the code of the rows below it does
                     if *kind != DiffKind::Note {
-                        spans.push(Span::new(Color::DarkGray, numbers_text(*old_no, *new_no, view.number_width)));
+                        spans.push(Span::new(Color::DarkGray, numbers_text(0, 0, view.number_width)));
                     }
                     spans.extend(code_spans(&text, kind.color(), None, None, &decor, &query));
                     Line::new(kind.row_bg().unwrap_or(Color::Black), spans)
@@ -334,7 +334,7 @@ impl Patch {
     fn row_has(&self, split: bool, row: usize, query: &[char]) -> bool {
         if split {
             match &self.split_view().rows[row] {
-                SplitRow::Full(_, text, ..) => has(text, query),
+                SplitRow::Full(_, text, _) => has(text, query),
                 SplitRow::Pair(old, new) => old.iter().chain(new.iter()).any(|cell| has(&cell.text, query)),
             }
         } else {
@@ -564,7 +564,7 @@ fn build_split(lines: &[DiffLine]) -> Vec<SplitRow> {
                     DiffKind::Context => {
                         rows.push(SplitRow::Pair(Some(cell(line.old_no, line)), Some(cell(line.new_no, line))))
                     }
-                    _ => rows.push(SplitRow::Full(kind, line.text.clone(), line.decor.clone(), (line.old_no, line.new_no))),
+                    _ => rows.push(SplitRow::Full(kind, line.text.clone(), line.decor.clone())),
                 }
             }
         }
@@ -656,11 +656,8 @@ pub fn parse_diff(text: &str) -> Patch {
         };
         let mut row = DiffLine::new(kind, text);
         match kind {
-            DiffKind::Hunk => {
-                (old_no, new_no) = hunk_start(line);
-                // the numbers of the first line: the header shows them as the code rows do
-                (row.old_no, row.new_no) = (old_no, new_no);
-            }
+            // the header has no numbers of its own: they are those of the row below it
+            DiffKind::Hunk => (old_no, new_no) = hunk_start(line),
             DiffKind::Context => {
                 (row.old_no, row.new_no) = (old_no, new_no);
                 old_no += 1;
@@ -776,7 +773,7 @@ mod tests {
         // the numbers (none in the old file, 1 in the new one) stay where they are
         assert_eq!(row(&patch.unified_lines(0, 5, 80, 2, "")[1]), "  1 cdef");
         // the name of the function in the header moves with the code
-        assert_eq!(row(&patch.unified_lines(0, 5, 30, 2, "")[0]), "1 1  name_of_a_function()");
+        assert_eq!(row(&patch.unified_lines(0, 5, 30, 2, "")[0]), "     name_of_a_function()");
         let split = patch.split_lines(0, 5, 21, 2, "");
         assert!(split[1].spans.iter().any(|s| s.text.starts_with("cdef")));
         // the longest code is 6 cells, and the 4 cells of the numbers are no room for it; the
@@ -898,8 +895,8 @@ mod tests {
         let patch = parse_diff("@@ -8,3 +10,3 @@\n a\n-b\n+c\n d\n");
         let row = |line: &Line| line.spans.iter().map(|s| s.text.as_str()).collect::<String>();
         let rows: Vec<String> = patch.unified_lines(0, 10, 80, 0, "").iter().map(row).collect();
-        // the header has the numbers of the first line
-        assert_eq!(rows, [" 8 10 ", " 8 10 a", " 9    b", "   11 c", "10 12 d"]);
+        // the header has no numbers, they are those of the row below it
+        assert_eq!(rows, ["      ", " 8 10 a", " 9    b", "   11 c", "10 12 d"]);
         // the split view has the same numbers, one on each side
         let SplitRow::Pair(Some(old), Some(new)) = &patch.split_view().rows[3] else { panic!("not a pair") };
         assert_eq!((old.no, new.no), (10, 12));
@@ -956,9 +953,11 @@ mod tests {
         assert_eq!(patch.unified[1].new_no, 69);
         let rows = patch.unified_lines(0, 5, 80, 0, "");
         assert_eq!(rows[0].bg, Color::Band);
-        // the numbers of the first line are in front of it, as in the rows
-        assert_eq!(rows[0].spans[0].text, "64 69 ");
-        assert_eq!(rows[3].spans[0].text, "80 85 ");
+        // the place of the numbers is blank, the name starts where the code of the rows does
+        assert_eq!(rows[0].spans[0].text, "      ");
+        assert_eq!(rows[3].spans[0].text, "      ");
+        let split = patch.split_lines(0, 5, 40, 0, "");
+        assert_eq!(split[0].spans[0].text, "      ");
     }
 
     #[test]
