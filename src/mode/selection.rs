@@ -100,13 +100,13 @@ fn highlight(line: &mut Line, from: usize, to: usize) {
         }
 
         if !before.is_empty() {
-            spans.push(Span { fg: span.fg, bg: span.bg, text: before });
+            spans.push(Span::with_bg(span.fg, span.bg, before));
         }
         if !inside.is_empty() {
-            spans.push(Span { fg: Color::White, bg: Some(SELECTED_BG), text: inside });
+            spans.push(Span::with_bg(Color::White, Some(SELECTED_BG), inside));
         }
         if !after.is_empty() {
-            spans.push(Span { fg: span.fg, bg: span.bg, text: after });
+            spans.push(Span::with_bg(span.fg, span.bg, after));
         }
     }
 
@@ -116,7 +116,7 @@ fn highlight(line: &mut Line, from: usize, to: usize) {
         pos = from;
     }
     if pos < to {
-        spans.push(Span { fg: Color::White, bg: Some(SELECTED_BG), text: " ".repeat(to - pos) });
+        spans.push(Span::with_bg(Color::White, Some(SELECTED_BG), " ".repeat(to - pos)));
     }
     line.spans = spans;
 }

@@ -153,12 +153,11 @@ pub struct Mode {
     side_by_side: bool,
     // text searched for in the diff, it stays marked in the code until it is cleared with Esc
     search: ReadLine,
-    // true while the text is being typed
-    searching: bool,
-    // row of the diff the search started from, Esc goes back to it
-    search_origin: usize,
+    // while the text is being typed: the row of the diff the search started from, Esc goes back
+    // to it
+    search_from: Option<usize>,
     // row of the diff the last jump went to, n and N go on from it
-    search_row: usize,
+    search_row: Option<usize>,
 
     // text selected with the mouse, painted until the next key or press
     selecting: Option<Selecting>,
@@ -321,11 +320,14 @@ impl Mode {
 
     // Rows of the diff that is shown, 0 when there is none.
     fn diff_len(&self) -> usize {
-        match self.diff_patch() {
-            Some(patch) if self.side_by_side => patch.split_view().rows.len(),
-            Some(patch) => patch.unified.len(),
-            None => 0,
-        }
+        self.diff_patch().map_or(0, |patch| patch.row_count(self.side_by_side))
+    }
+
+    // Show the diff from its top left corner, the jumps of the search are forgotten.
+    fn reset_diff_view(&mut self) {
+        self.diff_scroll = 0;
+        self.diff_hscroll = 0;
+        self.search_row = None;
     }
 
     // Keep the diff pane in step with the file under the cursor, like `sync_files` does for the
@@ -340,9 +342,7 @@ impl Mode {
         };
 
         if self.diff_shown.as_ref() != Some(&key) {
-            self.diff_scroll = 0;
-            self.diff_hscroll = 0;
-            self.search_row = 0;
+            self.reset_diff_view();
             self.diff_shown = Some(key.clone());
         }
 
@@ -579,7 +579,7 @@ impl Mode {
     fn show_diff_row(&mut self, ctx: &ModeContext, row: usize) {
         let height = Layout::new(ctx.viewport_size).diff.inner_height();
         self.diff_scroll = row.min(self.diff_len().saturating_sub(height));
-        self.search_row = row;
+        self.search_row = Some(row);
     }
 
     // Go to the first row from `start` on that has the searched text. False when there is none.
@@ -599,13 +599,12 @@ impl Mode {
         }
 
         let height = Layout::new(ctx.viewport_size).diff.inner_height();
-        let on_screen = self.search_row >= self.diff_scroll && self.search_row < self.diff_scroll + height;
-        let from = if on_screen { self.search_row } else { self.diff_scroll };
+        let on_screen = self.search_row.filter(|&row| row >= self.diff_scroll && row < self.diff_scroll + height);
         let start = match (forward, on_screen) {
-            (true, true) => from + 1,
-            (true, false) => from,
-            // usize::MAX is the last row
-            (false, _) => from.checked_sub(1).unwrap_or(usize::MAX),
+            (true, Some(row)) => row + 1,
+            (true, None) => self.diff_scroll,
+            // from the row above the top on goes round to usize::MAX, which `find_row` takes as the last row
+            (false, row) => row.unwrap_or(self.diff_scroll).wrapping_sub(1),
         };
         if !self.find_row(ctx, start, forward) {
             self.notice = format!("no match for \"{}\"", self.search.input());
@@ -614,17 +613,17 @@ impl Mode {
 
     // The keys while the text to search for is typed. Everything but the keys of the mouse is
     // for the text, so that no letter of it is taken for a command.
-    fn on_key_search(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
+    fn on_key_search(&mut self, ctx: &ModeContext, key: Key, origin: usize) -> ModeStatus {
         if key.is_submit() {
-            self.searching = false;
+            self.search_from = None;
         } else if key.is_cancel() {
-            self.searching = false;
+            self.search_from = None;
             self.search.clear();
-            self.diff_scroll = self.search_origin;
+            self.diff_scroll = origin;
         } else {
             // the view goes to the first match from where the search started, as the text grows
             self.search.on_key(key);
-            self.find_row(ctx, self.search_origin, true);
+            self.find_row(ctx, origin, true);
         }
         ModeStatus { pending_input: true }
     }
@@ -879,9 +878,7 @@ impl Mode {
 
         if let Some(entry) = self.selected_entry() {
             // the uncommitted changes have no hash, date or author to tell
-            let color = if entry.is_worktree() {
-                Color::DarkYellow
-            } else {
+            if !entry.is_worktree() {
                 lines.push(Line::new(
                     Color::Black,
                     vec![
@@ -890,8 +887,8 @@ impl Mode {
                         Span::new(Color::DarkGreen, entry.author.clone()),
                     ],
                 ));
-                Color::White
-            };
+            }
+            let color = if entry.is_worktree() { Color::DarkYellow } else { Color::White };
             let message = wrap_text(&entry.message, width, rows - lines.len());
             lines.extend(message.into_iter().map(|row| Line::plain(color, row)));
         }
@@ -1098,16 +1095,16 @@ impl ModeTrait for Mode {
         self.notice.clear();
 
         // the text to search for is being typed
-        if self.searching && !matches!(key, Key::Mouse(_)) {
-            return self.on_key_search(ctx, key);
+        match self.search_from {
+            Some(origin) if !matches!(key, Key::Mouse(_)) => return self.on_key_search(ctx, key, origin),
+            _ => (),
         }
 
         // / starts a search in the diff, from the tree or from the diff itself
         if key == Key::Char('/') && matches!(self.focus, Focus::Files | Focus::Diff) {
             self.focus = Focus::Diff;
-            self.searching = true;
+            self.search_from = Some(self.diff_scroll);
             self.search.clear();
-            self.search_origin = self.diff_scroll;
             return ModeStatus { pending_input: false };
         }
 
@@ -1125,9 +1122,7 @@ impl ModeTrait for Mode {
         // v switches the diff between unified and side by side, from any pane
         if key == Key::Char('v') && !self.filter.has_focus() {
             self.side_by_side = !self.side_by_side;
-            self.diff_scroll = 0;
-            self.diff_hscroll = 0;
-            self.search_row = 0;
+            self.reset_diff_view();
             return ModeStatus { pending_input: false };
         }
 
@@ -1220,7 +1215,7 @@ impl ModeTrait for Mode {
             State::Waiting(WaitOperation::Push) => "push",
         };
 
-        if self.searching {
+        if self.search_from.is_some() {
             return ("search", self.search.input(), "[enter]keep [esc]cancel");
         }
 

@@ -41,7 +41,8 @@ impl DiffKind {
     }
 }
 
-/// One row of the diff of a file. `text` is ready to draw: tabs are expanded, no line end.
+/// One row of the diff of a file. `text` is ready to draw: tabs are expanded, no line end, and
+/// the +/- or space in front of added, removed and context rows is left out, `kind` says it.
 #[derive(Clone, Debug)]
 pub struct DiffLine {
     pub kind: DiffKind,
@@ -91,7 +92,7 @@ impl Patch {
         let max_code_width = unified
             .iter()
             .filter(|line| matches!(line.kind, DiffKind::Added | DiffKind::Removed | DiffKind::Context))
-            .map(|line| text_width(line.text.get(1..).unwrap_or("")))
+            .map(|line| text_width(&line.text))
             .max()
             .unwrap_or(0);
         let max_hunk_width =
@@ -126,20 +127,22 @@ impl Patch {
         code.max(hunk)
     }
 
-    /// Rows of the unified view. The code is shifted `hscroll` cells to the left. The +/- of the
-    /// diff is not shown, the color of the row says it. The text that matches `query` stands out.
+    /// Number of rows of the unified or of the side by side view.
+    pub fn row_count(&self, split: bool) -> usize {
+        if split {
+            self.split_view().rows.len()
+        } else {
+            self.unified.len()
+        }
+    }
+
+    /// Rows of the unified view. The code is shifted `hscroll` cells to the left. The color of the
+    /// row says if it was added or removed. The text that matches `query` stands out.
     pub fn unified_lines(&self, scroll: usize, height: usize, hscroll: usize, query: &str) -> Vec<Line> {
         let query = lowered(query);
         let mut lines = Vec::new();
         for line in self.unified.iter().skip(scroll).take(height) {
-            let code = match line.kind {
-                DiffKind::Added | DiffKind::Removed | DiffKind::Context => line.text.get(1..).unwrap_or(""),
-                // a header has no +/- in front, and a note stays where it is
-                DiffKind::Hunk | DiffKind::Note => line.text.as_str(),
-            };
-            let code = if line.kind == DiffKind::Note { code.to_owned() } else { skip_cells(code, hscroll) };
-
-            let spans = code_spans(&code, line.kind.color(), None, &query);
+            let spans = code_spans(&scrolled_text(line.kind, &line.text, hscroll), line.kind.color(), None, &query);
             lines.push(Line::new(line.kind.row_bg().unwrap_or(Color::Black), spans));
         }
         lines
@@ -156,10 +159,9 @@ impl Patch {
         let mut lines = Vec::new();
         for row in view.rows.iter().skip(scroll).take(height) {
             let line = match row {
-                SplitRow::Full(DiffKind::Hunk, text) => {
-                    Line::new(Color::Black, code_spans(&skip_cells(text, hscroll), DiffKind::Hunk.color(), None, &query))
+                SplitRow::Full(kind, text) => {
+                    Line::new(Color::Black, code_spans(&scrolled_text(*kind, text, hscroll), kind.color(), None, &query))
                 }
-                SplitRow::Full(kind, text) => Line::new(Color::Black, code_spans(text, kind.color(), None, &query)),
                 SplitRow::Pair(old, new) => {
                     let mut spans = view.cell_spans(old, left_w, hscroll, &query);
                     spans.push(Span::new(Color::DarkGray, "\u{2502}"));
@@ -178,20 +180,12 @@ impl Patch {
     /// down.
     pub fn find_row(&self, split: bool, query: &str, start: usize, forward: bool) -> Option<usize> {
         let query = lowered(query);
-        let count = if split { self.split_view().rows.len() } else { self.unified.len() };
+        let count = self.row_count(split);
         if query.is_empty() || count == 0 {
             return None;
         }
 
-        let start = if forward {
-            if start >= count {
-                0
-            } else {
-                start
-            }
-        } else {
-            start.min(count - 1)
-        };
+        let start = if forward && start >= count { 0 } else { start.min(count - 1) };
         (0..count)
             .map(|step| if forward { (start + step) % count } else { (start + count - step) % count })
             .find(|&row| self.row_has(split, row, &query))
@@ -205,12 +199,7 @@ impl Patch {
                 SplitRow::Pair(old, new) => old.iter().chain(new.iter()).any(|cell| has(&cell.text, query)),
             }
         } else {
-            let line = &self.unified[row];
-            match line.kind {
-                // the +/- in front is no code
-                DiffKind::Added | DiffKind::Removed | DiffKind::Context => has(line.text.get(1..).unwrap_or(""), query),
-                DiffKind::Hunk | DiffKind::Note => has(&line.text, query),
-            }
+            has(&self.unified[row].text, query)
         }
     }
 }
@@ -225,7 +214,7 @@ impl SplitView {
                 let bg = cell.kind.row_bg();
                 let number = fit(&format!("{:>w$} ", cell.no, w = self.number_width), width.min(gutter));
                 let code = fit(&skip_cells(&cell.text, hscroll), width.saturating_sub(gutter));
-                let mut spans = vec![Span { fg: Color::DarkGray, bg, text: number }];
+                let mut spans = vec![Span::with_bg(Color::DarkGray, bg, number)];
                 spans.extend(code_spans(&code, cell.kind.color(), bg, query));
                 spans
             }
@@ -239,26 +228,48 @@ fn lowered(text: &str) -> Vec<char> {
     text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
 }
 
-// True when `text` has the lowercased `query` (not empty) in it.
+// True when `text` has the lowercased `query` (not empty) in it. This is asked for every row of
+// a big diff at each typed letter, so the usual query, plain ASCII, is compared on the bytes
+// without making a copy of the text.
 fn has(text: &str, query: &[char]) -> bool {
+    if query.iter().all(char::is_ascii) {
+        // the bytes of a char that is not ASCII are never ASCII, they cannot match
+        let same = |window: &[u8]| window.iter().zip(query).all(|(byte, q)| byte.to_ascii_lowercase() as char == *q);
+        return text.as_bytes().windows(query.len()).any(same);
+    }
     lowered(text).windows(query.len()).any(|window| window == query)
+}
+
+// The text of a row after the code was scrolled `hscroll` cells to the left. A hunk header moves
+// with the code, a note stays where it is.
+fn scrolled_text(kind: DiffKind, text: &str, hscroll: usize) -> String {
+    if kind == DiffKind::Note {
+        text.to_owned()
+    } else {
+        skip_cells(text, hscroll)
+    }
 }
 
 // `text` as spans of color `fg` on `bg`; the parts that match the lowercased `query` have the
 // color of the search. No match, or no query, makes one span.
 fn code_spans(text: &str, fg: Color, bg: Option<Color>, query: &[char]) -> Vec<Span> {
+    // no search is the usual case, and it needs no look at the chars
+    if query.is_empty() {
+        return vec![Span::with_bg(fg, bg, text)];
+    }
+
     let chars: Vec<char> = text.chars().collect();
     let lower = lowered(text);
     let piece = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
 
     let mut spans = Vec::new();
     let (mut done, mut at) = (0, 0);
-    while !query.is_empty() && at + query.len() <= lower.len() {
+    while at + query.len() <= lower.len() {
         if lower[at..at + query.len()] == *query {
             if done < at {
-                spans.push(Span { fg, bg, text: piece(done, at) });
+                spans.push(Span::with_bg(fg, bg, piece(done, at)));
             }
-            spans.push(Span { fg: Color::Black, bg: Some(MATCH_BG), text: piece(at, at + query.len()) });
+            spans.push(Span::with_bg(Color::Black, Some(MATCH_BG), piece(at, at + query.len())));
             at += query.len();
             done = at;
         } else {
@@ -266,7 +277,7 @@ fn code_spans(text: &str, fg: Color, bg: Option<Color>, query: &[char]) -> Vec<S
         }
     }
     if done < chars.len() || spans.is_empty() {
-        spans.push(Span { fg, bg, text: piece(done, chars.len()) });
+        spans.push(Span::with_bg(fg, bg, piece(done, chars.len())));
     }
     spans
 }
@@ -315,8 +326,7 @@ fn fit(text: &str, width: usize) -> String {
 // run of added ones is a change: the first of one sits against the first of the other.
 fn build_split(lines: &[DiffLine]) -> Vec<SplitRow> {
     fn cell(no: u32, line: &DiffLine) -> SplitCell {
-        // the first char is the +, - or space of the unified view
-        SplitCell { no, kind: line.kind, text: line.text.get(1..).unwrap_or("").to_owned() }
+        SplitCell { no, kind: line.kind, text: line.text.clone() }
     }
 
     fn flush(rows: &mut Vec<SplitRow>, removed: &mut Vec<SplitCell>, added: &mut Vec<SplitCell>) {
@@ -402,7 +412,8 @@ pub fn parse_diff(text: &str) -> Patch {
             Some(_) => DiffKind::Note,
         };
         let text = match kind {
-            DiffKind::Added | DiffKind::Removed | DiffKind::Context => expand_tabs(line),
+            // the first char is the +, - or space, it is not code
+            DiffKind::Added | DiffKind::Removed | DiffKind::Context => expand_tabs(line.get(1..).unwrap_or("")),
             _ => line.to_owned(),
         };
         lines.push(DiffLine { kind, text });
@@ -415,17 +426,12 @@ pub fn parse_diff(text: &str) -> Patch {
     Patch::new(lines)
 }
 
-// Replace the tabs of a diff row by spaces up to the next tab stop. The first char of the row
-// (+, - or space) is not code, so the stops are counted from the second one.
-fn expand_tabs(line: &str) -> String {
-    let mut chars = line.chars();
-    let mut out = String::with_capacity(line.len());
-    if let Some(prefix) = chars.next() {
-        out.push(prefix);
-    }
+// Replace the tabs of the code of a diff row by spaces up to the next tab stop.
+fn expand_tabs(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
 
     let mut column = 0;
-    for c in chars {
+    for c in code.chars() {
         if c == '\t' {
             let spaces = TAB_WIDTH - column % TAB_WIDTH;
             out.extend(std::iter::repeat(' ').take(spaces));
@@ -448,7 +454,7 @@ mod tests {
         let lines = parse_diff(text).unified;
         let kinds: Vec<_> = lines.iter().map(|l| l.kind).collect();
         assert_eq!(kinds, [DiffKind::Hunk, DiffKind::Context, DiffKind::Removed, DiffKind::Added, DiffKind::Note]);
-        assert_eq!(lines[3].text, "+new");
+        assert_eq!(lines[3].text, "new");
     }
 
     #[test]
@@ -460,9 +466,9 @@ mod tests {
 
     #[test]
     fn tabs_go_to_the_stops_of_the_code() {
-        assert_eq!(expand_tabs("+\tx"), "+    x");
-        assert_eq!(expand_tabs("+ab\tx"), "+ab  x");
-        assert_eq!(expand_tabs(" \t\ty"), format!(" {}y", " ".repeat(8)));
+        assert_eq!(expand_tabs("\tx"), "    x");
+        assert_eq!(expand_tabs("ab\tx"), "ab  x");
+        assert_eq!(expand_tabs("\t\ty"), format!("{}y", " ".repeat(8)));
     }
 
     #[test]
@@ -523,8 +529,8 @@ mod tests {
 ",
         );
         let unified = patch.unified_lines(0, 10, 0, "");
-        let bgs: Vec<_> = unified.iter().map(|line| line.bg as u8).collect();
-        assert_eq!(bgs, [Color::Black, Color::Black, Color::DeepRed, Color::DeepGreen].map(|c| c as u8));
+        let bgs: Vec<_> = unified.iter().map(|line| line.bg).collect();
+        assert_eq!(bgs, [Color::Black, Color::Black, Color::DeepRed, Color::DeepGreen]);
 
         // the old side of the pair is red, the new one green, the gutter included
         let split = patch.split_lines(0, 10, 41, 0, "");
@@ -575,6 +581,6 @@ mod tests {
     #[test]
     fn crlf_is_removed() {
         let lines = parse_diff("@@ -1 +1 @@\r\n+a\r\n").unified;
-        assert_eq!(lines[1].text, "+a");
+        assert_eq!(lines[1].text, "a");
     }
 }

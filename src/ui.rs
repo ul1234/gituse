@@ -49,7 +49,7 @@ pub fn set_foreground_color(buf: &mut Vec<u8>, color: Color) {
     buf.push(b'm');
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Color {
     Black,
     DarkRed,
@@ -161,6 +161,10 @@ pub struct Span {
 impl Span {
     pub fn new<S: Into<String>>(fg: Color, text: S) -> Self {
         Self { fg, bg: None, text: text.into() }
+    }
+
+    pub fn with_bg<S: Into<String>>(fg: Color, bg: Option<Color>, text: S) -> Self {
+        Self { fg, bg, text: text.into() }
     }
 }
 
