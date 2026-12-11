@@ -217,6 +217,26 @@ impl Patch {
             .find(|&row| self.row_has(split, row, &query))
     }
 
+    /// The first row of a hunk header from row `start` on (it included) going down, or up when
+    /// `forward` is false. None when there is no such row: the search does not go round.
+    pub fn find_hunk(&self, split: bool, start: usize, forward: bool) -> Option<usize> {
+        let count = self.row_count(split);
+        let is_hunk = |&row: &usize| {
+            if split {
+                matches!(self.split_view().rows[row], SplitRow::Full(DiffKind::Hunk, _))
+            } else {
+                self.unified[row].kind == DiffKind::Hunk
+            }
+        };
+        if forward {
+            (start..count).find(is_hunk)
+        } else if count > 0 {
+            (0..=start.min(count - 1)).rev().find(is_hunk)
+        } else {
+            None
+        }
+    }
+
     // True when the code of the row has the lowercased `query`.
     fn row_has(&self, split: bool, row: usize, query: &[char]) -> bool {
         if split {
@@ -727,6 +747,18 @@ mod tests {
         // the new line between the two pairs has nothing against it
         assert_eq!(pair(2), (None, Some("a brand new unrelated statement".to_owned())));
         assert_eq!(pair(3), (Some("second line here".to_owned()), Some("second line there".to_owned())));
+    }
+
+    #[test]
+    fn hunks_are_found_in_both_views() {
+        let patch = parse_diff("@@ -1 +1 @@\n a\n@@ -9 +9 @@\n b\n@@ -20 +20 @@\n c\n");
+        for split in [false, true] {
+            assert_eq!(patch.find_hunk(split, 1, true), Some(2));
+            assert_eq!(patch.find_hunk(split, 3, true), Some(4));
+            assert_eq!(patch.find_hunk(split, 5, true), None);
+            assert_eq!(patch.find_hunk(split, 3, false), Some(2));
+            assert_eq!(patch.find_hunk(split, 1, false), Some(0));
+        }
     }
 
     #[test]

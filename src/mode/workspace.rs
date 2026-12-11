@@ -156,8 +156,9 @@ pub struct Mode {
     // while the text is being typed: the row of the diff the search started from, Esc goes back
     // to it
     search_from: Option<usize>,
-    // row of the diff the last jump went to, n and N go on from it
-    search_row: Option<usize>,
+    // row of the diff the last jump went to (a match of the search, a hunk), the keys that jump
+    // go on from it
+    jump_row: Option<usize>,
 
     // text selected with the mouse, painted until the next key or press
     selecting: Option<Selecting>,
@@ -327,7 +328,7 @@ impl Mode {
     fn reset_diff_view(&mut self) {
         self.diff_scroll = 0;
         self.diff_hscroll = 0;
-        self.search_row = None;
+        self.jump_row = None;
     }
 
     // Keep the diff pane in step with the file under the cursor, like `sync_files` does for the
@@ -562,6 +563,10 @@ impl Mode {
             Key::Left => self.focus = Focus::Files,
             Key::Char('n') => self.find_next(ctx, true),
             Key::Char('N') => self.find_next(ctx, false),
+            Key::Char(']') => self.jump_hunk(ctx, true),
+            Key::Char('[') => self.jump_hunk(ctx, false),
+            Key::Char('}') => self.jump_file(ctx, true),
+            Key::Char('{') => self.jump_file(ctx, false),
             _ => (),
         }
 
@@ -579,7 +584,7 @@ impl Mode {
     fn show_diff_row(&mut self, ctx: &ModeContext, row: usize) {
         let height = Layout::new(ctx.viewport_size).diff.inner_height();
         self.diff_scroll = row.min(self.diff_len().saturating_sub(height));
-        self.search_row = Some(row);
+        self.jump_row = Some(row);
     }
 
     // Go to the first row from `start` on that has the searched text. False when there is none.
@@ -591,23 +596,48 @@ impl Mode {
         row.is_some()
     }
 
-    // n and N: the next or the previous row with the searched text. They go on from the row of
-    // the last jump, or from the top of the pane when that row was scrolled out of it.
+    // The row the keys that jump in the diff look from: the one after (or before) the last jump,
+    // or the top of the pane when that row was scrolled out of it. None is above the first row.
+    fn jump_start(&self, ctx: &ModeContext, forward: bool) -> Option<usize> {
+        let height = Layout::new(ctx.viewport_size).diff.inner_height();
+        let on_screen = self.jump_row.filter(|&row| row >= self.diff_scroll && row < self.diff_scroll + height);
+        match (forward, on_screen) {
+            (true, Some(row)) => Some(row + 1),
+            (true, None) => Some(self.diff_scroll),
+            (false, row) => row.unwrap_or(self.diff_scroll).checked_sub(1),
+        }
+    }
+
+    // n and N: the next or the previous row with the searched text.
     fn find_next(&mut self, ctx: &ModeContext, forward: bool) {
         if self.search.input().is_empty() {
             return;
         }
 
-        let height = Layout::new(ctx.viewport_size).diff.inner_height();
-        let on_screen = self.search_row.filter(|&row| row >= self.diff_scroll && row < self.diff_scroll + height);
-        let start = match (forward, on_screen) {
-            (true, Some(row)) => row + 1,
-            (true, None) => self.diff_scroll,
-            // from the row above the top on goes round to usize::MAX, which `find_row` takes as the last row
-            (false, row) => row.unwrap_or(self.diff_scroll).wrapping_sub(1),
-        };
+        // above the first row the search goes round to the end, usize::MAX is the last row
+        let start = self.jump_start(ctx, forward).unwrap_or(usize::MAX);
         if !self.find_row(ctx, start, forward) {
             self.notice = format!("no match for \"{}\"", self.search.input());
+        }
+    }
+
+    // ] and [: the next or the previous hunk of the diff.
+    fn jump_hunk(&mut self, ctx: &ModeContext, forward: bool) {
+        let start = self.jump_start(ctx, forward);
+        let row =
+            start.and_then(|start| self.diff_patch().and_then(|patch| patch.find_hunk(self.side_by_side, start, forward)));
+        match row {
+            Some(row) => self.show_diff_row(ctx, row),
+            None => self.notice = format!("no hunk {}", if forward { "below" } else { "above" }),
+        }
+    }
+
+    // } and {: the diff of the next or the previous file of the tree, without going back to it.
+    fn jump_file(&mut self, ctx: &ModeContext, forward: bool) {
+        let before = self.file_select.cursor;
+        self.on_key_files(ctx, if forward { Key::Down } else { Key::Up });
+        if self.file_select.cursor == before {
+            self.notice = format!("no file {}", if forward { "after" } else { "before" });
         }
     }
 
@@ -1237,7 +1267,7 @@ impl ModeTrait for Mode {
                 (name, left_help, right_help)
             }
             Focus::Diff => {
-                let left_help = "[up/down]scroll [left/right]sideways [pgup/pgdn]page [home/end]top/bottom [/]search [n/N]next/prev [v]split/unified";
+                let left_help = "[up/down]scroll [left/right]sideways [pgup/pgdn]page [home/end]top/bottom [/]search [n/N]next/prev match []/[]hunk [}/{]file [v]split/unified";
                 let right_help = "[esc]clear search [left]back to files at the left edge [tab]switch";
                 (name, left_help, right_help)
             }
