@@ -15,7 +15,7 @@ use crate::{
         *,
     },
     platform::{set_clipboard_text, Key, MouseEvent, MouseKind},
-    ui::{Color, Drawer, Layout, Line, Rect, Span},
+    ui::{shown_char, text_width, Color, Drawer, Layout, Line, Rect, Span},
 };
 
 // Number of commits asked from git at once. The next page is loaded when the cursor reaches the
@@ -38,6 +38,15 @@ const WHEEL_ROWS: usize = 3;
 
 // Cells the code moves with one press of Left or Right in the diff pane.
 const HSCROLL_STEP: usize = 8;
+
+// Rows at the bottom of the commit pane for the whole text of the commit under the cursor: a
+// separator, the hash with the date and the author, and the rows of the message. The strip is
+// left out when it would leave the list less than MIN_LIST_ROWS rows.
+const DETAIL_ROWS: usize = 5;
+const MIN_LIST_ROWS: usize = 5;
+
+// Characters of the hash shown in the list, the strip has all of it.
+const SHORT_HASH_LEN: usize = 7;
 
 // A diff is identified by what is compared and the path of the file.
 type DiffKey = (DiffSource, String);
@@ -163,7 +172,7 @@ impl Mode {
 
     // Rows of the commit pane that can hold commits (the filter text takes one row).
     fn visible_height(&self, ctx: &ModeContext) -> usize {
-        let rows = Layout::new(ctx.viewport_size).commits.inner_height();
+        let rows = commit_list_height(Layout::new(ctx.viewport_size).commits.inner_height());
         if self.filter.is_filtering() {
             rows.saturating_sub(1)
         } else {
@@ -565,7 +574,7 @@ impl Mode {
         let rect = Self::pane_rect(layout, pane);
         match pane {
             Focus::Files => self.file_lines(rect.inner_height()),
-            Focus::Commits => self.commit_lines(rect.inner_height()),
+            Focus::Commits => self.commit_lines(rect.inner_width(), rect.inner_height()),
             Focus::Diff => self.diff_rows(rect.inner_width(), rect.inner_height()),
         }
     }
@@ -618,12 +627,13 @@ impl Mode {
     }
 
     // Put the cursor of `pane` on the row the mouse is on.
-    fn select_row(&mut self, pane: Focus, row: usize) {
+    fn select_row(&mut self, pane: Focus, layout: &Layout, row: usize) {
         match pane {
             Focus::Commits => {
-                // the filter text takes the first row
+                // the filter text takes the first row, the strip of the commit text the last ones
                 let first_row = if self.filter.is_filtering() { 1 } else { 0 };
-                if let Some(row) = row.checked_sub(first_row) {
+                let in_list = row < commit_list_height(layout.commits.inner_height());
+                if let Some(row) = row.checked_sub(first_row).filter(|_| in_list) {
                     let index = self.select.scroll + row;
                     if index < self.filter.visible_indices().len() {
                         self.select.cursor = index;
@@ -670,7 +680,7 @@ impl Mode {
                     let cell = Self::cell_in(Self::pane_rect(&layout, pane), mouse.x, mouse.y);
                     // a press on the border selects nothing
                     if Self::pane_rect(&layout, pane).inner_row(mouse.x, mouse.y).is_some() {
-                        self.select_row(pane, cell.0);
+                        self.select_row(pane, &layout, cell.0);
                         let double = mouse.kind == MouseKind::DoublePress;
                         self.selecting = Some(Selecting { pane, selection: Selection::new(cell), dragging: true, double });
                     }
@@ -710,7 +720,8 @@ impl Mode {
         ModeStatus { pending_input: false }
     }
 
-    fn commit_lines(&self, height: usize) -> Vec<Line> {
+    fn commit_lines(&self, width: usize, height: usize) -> Vec<Line> {
+        let list_height = commit_list_height(height);
         let mut lines = Vec::new();
 
         if self.filter.is_filtering() {
@@ -724,7 +735,7 @@ impl Mode {
 
         let cursor_bg = self.cursor_bg(Focus::Commits);
 
-        let rows = height.saturating_sub(lines.len());
+        let rows = list_height.saturating_sub(lines.len());
         let visible = self.filter.visible_indices();
         for (i, &entry_index) in visible.iter().enumerate().skip(self.select.scroll).take(rows) {
             let entry = &self.entries[entry_index];
@@ -738,9 +749,10 @@ impl Mode {
             if !entry.graph.is_empty() {
                 spans.push(Span::new(color(Color::White), format!("{} ", entry.graph)));
             }
-            spans.push(Span::new(color(Color::DarkYellow), format!("{} ", entry.hash)));
+            let short_hash: String = entry.hash.chars().take(SHORT_HASH_LEN).collect();
+            spans.push(Span::new(color(Color::DarkYellow), format!("{} ", short_hash)));
             if !entry.refs.is_empty() {
-                spans.push(Span::new(color(Color::DarkRed), format!("({}) ", entry.refs)));
+                spans.push(Span::new(color(Color::DarkRed), format!("({}) ", short_refs(&entry.refs))));
             }
             spans.push(Span::new(color(Color::White), entry.message.clone()));
 
@@ -754,6 +766,39 @@ impl Mode {
                 State::Waiting(_) => "working...",
             };
             lines.push(Line::plain(Color::DarkYellow, text));
+        }
+
+        // the strip keeps its place at the bottom, whatever the list has in it
+        if list_height < height {
+            lines.resize_with(list_height, || Line::plain(Color::White, ""));
+            lines.extend(self.commit_detail(width, height - list_height));
+        }
+
+        lines
+    }
+
+    // The strip under the commit list: what the list row cannot show of the commit under the
+    // cursor, its whole message and who made it when.
+    fn commit_detail(&self, width: usize, rows: usize) -> Vec<Line> {
+        let mut lines = vec![Line::plain(Color::DarkGray, "\u{2500}".repeat(width))];
+
+        if let Some(entry) = self.selected_entry() {
+            // the uncommitted changes have no hash, date or author to tell
+            let color = if entry.is_worktree() {
+                Color::DarkYellow
+            } else {
+                lines.push(Line::new(
+                    Color::Black,
+                    vec![
+                        Span::new(Color::DarkYellow, format!("{} ", entry.hash)),
+                        Span::new(Color::DarkBlue, format!("{} ", entry.date)),
+                        Span::new(Color::DarkGreen, entry.author.clone()),
+                    ],
+                ));
+                Color::White
+            };
+            let message = wrap_text(&entry.message, width, rows - lines.len());
+            lines.extend(message.into_iter().map(|row| Line::plain(color, row)));
         }
 
         lines
@@ -850,6 +895,70 @@ impl Mode {
 
         lines
     }
+}
+
+// Rows of the commit pane (`inner_height` of it) that are for the list, the rest is the strip
+// with the text of the commit under the cursor.
+fn commit_list_height(inner_height: usize) -> usize {
+    if inner_height >= DETAIL_ROWS + MIN_LIST_ROWS {
+        inner_height - DETAIL_ROWS
+    } else {
+        inner_height
+    }
+}
+
+// The refs of a commit for the list row: the first one and how many more there are, a commit
+// with many branches and tags would take the row. The strip of the pane has the commit's text.
+fn short_refs(refs: &str) -> String {
+    let mut names = refs.split(", ");
+    let first = names.next().unwrap_or("");
+    match names.count() {
+        0 => first.to_owned(),
+        more => format!("{} +{}", first, more),
+    }
+}
+
+// Cut a text in rows of at most `width` cells, at a space when the row has one. What does not fit
+// in `max_rows` rows is replaced by "..." at the end of the last row.
+fn wrap_text(text: &str, width: usize, max_rows: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    if width == 0 {
+        return rows;
+    }
+
+    let mut rest: Vec<(char, usize)> = text.chars().map(shown_char).collect();
+    while !rest.is_empty() && rows.len() < max_rows {
+        // the chars that fit in the row, at least one so that the loop always ends
+        let mut used = 0;
+        let mut fit = rest
+            .iter()
+            .take_while(|(_, w)| {
+                used += w;
+                used <= width
+            })
+            .count()
+            .max(1);
+        if fit < rest.len() && rest[fit].0 != ' ' {
+            // the row ends after the last space it has, the word that does not fit goes on the next one
+            if let Some(space) = rest[..fit].iter().rposition(|(c, _)| *c == ' ').filter(|&space| space > 0) {
+                fit = space;
+            }
+        }
+        rows.push(rest[..fit].iter().map(|(c, _)| *c).collect::<String>().trim_end().to_owned());
+        let skipped = rest[fit..].iter().take_while(|(c, _)| *c == ' ').count();
+        rest.drain(..fit + skipped);
+    }
+
+    // the text goes on: show it with the dots, in the cells of the last row
+    if !rest.is_empty() {
+        if let Some(last) = rows.last_mut() {
+            while !last.is_empty() && text_width(last) + 3 > width {
+                last.pop();
+            }
+            last.push_str("...");
+        }
+    }
+    rows
 }
 
 // Color of the status letter of a changed file.
@@ -1052,4 +1161,47 @@ where
         let result = f(ctx.backend.deref()).and_then(|_| ctx.backend.log_since(0, PAGE_SIZE, base));
         ctx.event_sender.send_response(ModeResponse::Workspace(Response::Refresh(result)));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_wrapped_at_spaces() {
+        let rows = wrap_text("fix the long running message of a commit", 12, 5);
+        assert_eq!(rows, ["fix the long", "running", "message of a", "commit"]);
+    }
+
+    #[test]
+    fn word_longer_than_a_row_is_cut() {
+        assert_eq!(wrap_text("abcdefghij", 4, 5), ["abcd", "efgh", "ij"]);
+    }
+
+    #[test]
+    fn rest_that_does_not_fit_ends_with_dots() {
+        let rows = wrap_text("one two three four five six", 9, 2);
+        assert_eq!(rows, ["one two", "three..."]);
+        assert!(rows.iter().all(|row| text_width(row) <= 9));
+    }
+
+    #[test]
+    fn wide_chars_count_two_cells() {
+        // 3 wide chars take 6 cells: two rows of 4 cells hold 2 + 1 of them
+        assert_eq!(wrap_text("\u{4e2d}\u{6587}\u{5b57}", 4, 3), ["\u{4e2d}\u{6587}", "\u{5b57}"]);
+        // a row narrower than a wide char still takes one, so the loop ends
+        assert_eq!(wrap_text("\u{4e2d}\u{6587}", 1, 5).len(), 2);
+    }
+
+    #[test]
+    fn refs_are_counted() {
+        assert_eq!(short_refs("HEAD -> master"), "HEAD -> master");
+        assert_eq!(short_refs("HEAD -> master, origin/master, tag: v1"), "HEAD -> master +2");
+    }
+
+    #[test]
+    fn strip_is_left_out_of_a_small_pane() {
+        assert_eq!(commit_list_height(30), 30 - DETAIL_ROWS);
+        assert_eq!(commit_list_height(DETAIL_ROWS + MIN_LIST_ROWS - 1), DETAIL_ROWS + MIN_LIST_ROWS - 1);
+    }
 }
