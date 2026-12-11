@@ -665,13 +665,6 @@ impl Mode {
         ModeStatus { pending_input: true }
     }
 
-    // Do something that only changes the header. The key is taken: the program must not also
-    // act on it, b would take it to the branches.
-    fn act(&mut self, action: impl FnOnce(&mut Self)) -> ModeStatus {
-        action(self);
-        ModeStatus { pending_input: true }
-    }
-
     // The pane under the mouse (the border included).
     fn pane_at(layout: &Layout, x: u16, y: u16) -> Option<Focus> {
         PANES.iter().copied().find(|&pane| Self::pane_rect(layout, pane).contains(x, y))
@@ -748,17 +741,6 @@ impl Mode {
         self.diff_patch().and_then(|patch| patch.new_line_at(self.side_by_side, row)).unwrap_or(1)
     }
 
-    // The row of the diff that the keys that need a line act on. There is no cursor in the diff:
-    // it is the row at the top of the pane, where the jumps of the search and of the hunks put
-    // the row they go to. With the keys in the tree it is the first row, the first change.
-    fn key_row(&self) -> usize {
-        if self.focus == Focus::Diff {
-            self.diff_scroll
-        } else {
-            0
-        }
-    }
-
     // y: put on the clipboard what the pane has under its cursor: the hash of the commit, the path
     // of the file, or the path and the line in the diff.
     fn copy_target(&mut self, ctx: &ModeContext) {
@@ -774,34 +756,6 @@ impl Mode {
         };
     }
 
-    // Show `waiting` in the header, and in its place what `work` gives when it is done. The work
-    // is slow (git, the network) and runs in a thread.
-    fn notice_later<F>(&mut self, ctx: &ModeContext, waiting: String, work: F)
-    where
-        F: 'static + Send + FnOnce(&dyn Backend) -> String,
-    {
-        self.notice = waiting;
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let text = work(ctx.backend.deref());
-            ctx.event_sender.send_response(ModeResponse::Workspace(Response::Notice(text)));
-        });
-    }
-
-    // b: who last changed the line at the top of the diff, found by git in a thread.
-    fn blame(&mut self, ctx: &ModeContext) {
-        let (source, path) = match self.diff_target() {
-            Some(key) => key,
-            None => return,
-        };
-        let line = self.line_at(self.key_row());
-        let at = format!("{}:{}", path, line);
-        self.notice_later(ctx, format!("blame {} ...", at), move |backend| match backend.blame_line(&source, &path, line) {
-            Ok(text) => format!("{}  {}", at, text),
-            Err(error) => format!("blame {} failed: {}", at, error.trim()),
-        });
-    }
-
     // B: open the pull request of the commit under the cursor of the list in the browser. The host
     // is asked in a thread, and some commits have no pull request: the header says so.
     fn open_pull_request(&mut self, ctx: &ModeContext) {
@@ -812,10 +766,13 @@ impl Mode {
                 return;
             }
         };
-        let waiting = format!("looking for the pull request of {} ...", hash);
-        self.notice_later(ctx, waiting, move |backend| {
+        self.notice = format!("looking for the pull request of {} ...", hash);
+
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let backend = ctx.backend.deref();
             let found = backend.full_hash(&hash).and_then(|full| pull_request::find(&backend.remote_url()?, &full));
-            match found {
+            let text = match found {
                 Ok(Some(pr)) => {
                     let what = format!("#{} [{}] {}", pr.number, pr.state, pr.title);
                     if open_url(&pr.url) {
@@ -826,7 +783,8 @@ impl Mode {
                 }
                 Ok(None) => format!("{} has no pull request", hash),
                 Err(error) => format!("pull request of {}: {}", hash, error.trim()),
-            }
+            };
+            ctx.event_sender.send_response(ModeResponse::Workspace(Response::Notice(text)));
         });
     }
 
@@ -1288,14 +1246,14 @@ impl ModeTrait for Mode {
             return ModeStatus { pending_input: false };
         }
 
-        // y, b and B work in every pane, unless the filter text is being typed
-        if !self.filter.has_focus() {
-            match (key, self.focus) {
-                (Key::Char('y'), _) => return self.act(|mode| mode.copy_target(ctx)),
-                (Key::Char('b'), Focus::Files | Focus::Diff) => return self.act(|mode| mode.blame(ctx)),
-                (Key::Char('B'), _) => return self.act(|mode| mode.open_pull_request(ctx)),
-                _ => (),
+        // y and B work in every pane, unless the filter text is being typed
+        if !self.filter.has_focus() && matches!(key, Key::Char('y' | 'B')) {
+            if key == Key::Char('y') {
+                self.copy_target(ctx);
+            } else {
+                self.open_pull_request(ctx);
             }
+            return ModeStatus { pending_input: false };
         }
 
         let before = self.selected_source();
@@ -1406,12 +1364,12 @@ impl ModeTrait for Mode {
             }
             Focus::Files => {
                 let left_help = "[enter]read diff [left/right]close/open folder [/]search [v]split/unified";
-                let right_help = "[e]zed [y]copy [b]blame [B]PR [tab]pane";
+                let right_help = "[e]zed [y]copy [B]PR [tab]pane";
                 (name, left_help, right_help)
             }
             Focus::Diff => {
                 let left_help = "[arrows]scroll [/]search [n/N]match []/[]hunk [}/{]file [v]split/unified";
-                let right_help = "[e/dbl-click]zed [y]copy [b]blame [B]PR [esc]clear [tab]pane";
+                let right_help = "[e/dbl-click]zed [y]copy [B]PR [esc]clear [tab]pane";
                 (name, left_help, right_help)
             }
         }

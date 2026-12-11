@@ -429,28 +429,6 @@ impl Backend for Git {
         Ok(output.trim().to_owned())
     }
 
-    fn blame_line(&self, source: &DiffSource, path: &str, line: u32) -> BackendResult<String> {
-        // the state of the file that the line number is of: the end of the range, the commit, or
-        // the file on the disk
-        let revision = match source {
-            DiffSource::Commit(revision) => Some(revision.as_str()),
-            DiffSource::Range { to, .. } => Some(to.as_str()),
-            DiffSource::Worktree { .. } => None,
-        };
-        let range = format!("{},{}", line, line);
-        let mut args = vec!["blame", "--porcelain", "-L", &range];
-        args.extend(revision);
-        args.extend(["--", path]);
-
-        // the porcelain format starts with the full hash of the commit
-        let output = Process::spawn("git", &args)?.wait()?;
-        let hash = output.split_whitespace().next().unwrap_or("");
-        if hash.is_empty() || hash.bytes().all(|b| b == b'0') {
-            return Ok("not committed yet".to_owned());
-        }
-        Ok(Process::spawn("git", &["show", "-s", "--format=%h  %aN  %as  %s", hash])?.wait()?.trim().to_owned())
-    }
-
     fn remote_url(&self) -> BackendResult<String> {
         // the remote of the branch, else origin, with the rewrites of the config applied
         Ok(Process::spawn("git", &["ls-remote", "--get-url"])?.wait()?.trim().to_owned())

@@ -229,9 +229,6 @@ pub trait Backend: 'static + Send + Sync {
     fn file_diff(&self, source: &DiffSource, path: &str, untracked: bool) -> BackendResult<String>;
     /// The full hash of a revision.
     fn full_hash(&self, revision: &str) -> BackendResult<String>;
-    /// Who last changed a line of the new file of `source` (the line number is the one of that
-    /// file): the commit, the author, the date and the subject in one line.
-    fn blame_line(&self, source: &DiffSource, path: &str, line: u32) -> BackendResult<String>;
     /// The URL of the remote the repository comes from.
     fn remote_url(&self) -> BackendResult<String>;
 
