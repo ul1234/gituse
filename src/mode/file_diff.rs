@@ -383,11 +383,11 @@ fn numbers_width_of(digits: usize) -> usize {
     2 * digits + 2
 }
 
-// The rest of a hunk header row after `used` cells: a gap and a line to the right edge of a pane
+// The rest of a hunk header row after `used` cells: a gap and a double line to the right edge of a pane
 // `width` cells wide, so that the hunks stand apart from one another.
 fn rule_after(used: usize, width: usize) -> Option<Span> {
     let rule = width.checked_sub(used + 1).filter(|&cells| cells > 0)?;
-    Some(Span::new(Color::DarkGray, format!(" {}", "\u{2500}".repeat(rule))))
+    Some(Span::new(Color::Rule, format!(" {}", "\u{2550}".repeat(rule))))
 }
 
 // The line numbers in front of a row, each `width` digits wide and blank when it is 0.
@@ -779,7 +779,7 @@ mod tests {
         // the name of the function in the header moves with the code
         assert_eq!(
             row(&patch.unified_lines(0, 5, 30, 2, "")[0]),
-            "1 1  name_of_a_function() \u{2500}\u{2500}\u{2500}\u{2500}"
+            "1 1  name_of_a_function() \u{2550}\u{2550}\u{2550}\u{2550}"
         );
         let split = patch.split_lines(0, 5, 21, 2, "");
         assert!(split[1].spans.iter().any(|s| s.text.starts_with("cdef")));
@@ -903,7 +903,7 @@ mod tests {
         let rows: Vec<String> = patch.unified_lines(0, 10, 80, 0, "").iter().map(row).collect();
         // the header has the numbers of the first line, and a line to the edge of the pane that
         // sets the hunk apart from the one before it
-        assert!(rows[0].starts_with(" 8 10  \u{2500}"));
+        assert!(rows[0].starts_with(" 8 10  \u{2550}"));
         assert_eq!(rows[0].chars().count(), 80);
         assert_eq!(rows[1..], [" 8 10 a", " 9    b", "   11 c", "10 12 d"]);
         // the split view has the same numbers, one on each side

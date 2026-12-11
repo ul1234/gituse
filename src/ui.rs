@@ -75,6 +75,8 @@ pub enum Color {
     SyntaxFunction,
     // a dim band, behind the rows that tell where a hunk starts
     Band,
+    // the line that sets a hunk apart, a color no piece of code has
+    Rule,
 }
 impl Color {
     fn code(&self) -> &str {
@@ -99,6 +101,7 @@ impl Color {
             Self::SyntaxPreproc => "111",
             Self::SyntaxFunction => "229",
             Self::Band => "236",
+            Self::Rule => "39",
         }
     }
 }
