@@ -14,7 +14,7 @@ use crate::{
         selection::Selection,
         *,
     },
-    platform::{open_in_editor, set_clipboard_text, Key, MouseEvent, MouseKind},
+    platform::{open_in_editor, open_url, set_clipboard_text, Key, MouseEvent, MouseKind},
     ui::{shown_char, text_width, Color, Drawer, Layout, Line, Rect, Span},
 };
 
@@ -55,6 +55,8 @@ pub enum Response {
     Files(DiffSource, BackendResult<Vec<RevisionEntry>>),
     // the diff of one file of one commit
     Diff(DiffKey, BackendResult<Patch>),
+    // the text for the header, the answer of something that was asked from a thread
+    Notice(String),
 }
 
 #[derive(Clone, Debug)]
@@ -663,6 +665,12 @@ impl Mode {
         ModeStatus { pending_input: true }
     }
 
+    // Do something that only changes the header, and say that no key is waited for.
+    fn act(&mut self, action: impl FnOnce(&mut Self)) -> ModeStatus {
+        action(self);
+        ModeStatus { pending_input: false }
+    }
+
     // The pane under the mouse (the border included).
     fn pane_at(layout: &Layout, x: u16, y: u16) -> Option<Focus> {
         PANES.iter().copied().find(|&pane| Self::pane_rect(layout, pane).contains(x, y))
@@ -734,6 +742,87 @@ impl Mode {
         }
     }
 
+    // The line of the new file that a row of the diff stands for.
+    fn line_at(&self, row: usize) -> u32 {
+        self.diff_patch().and_then(|patch| patch.new_line_at(self.side_by_side, row)).unwrap_or(1)
+    }
+
+    // The row of the diff that the keys that need a line act on. There is no cursor in the diff:
+    // it is the row at the top of the pane, where the jumps of the search and of the hunks put
+    // the row they go to. With the keys in the tree it is the first row, the first change.
+    fn key_row(&self) -> usize {
+        if self.focus == Focus::Diff {
+            self.diff_scroll
+        } else {
+            0
+        }
+    }
+
+    // y: put on the clipboard what the pane has under its cursor: the hash of the commit, the path
+    // of the file, or the path and the line in the diff.
+    fn copy_target(&mut self, ctx: &ModeContext) {
+        let text = match self.focus {
+            Focus::Commits => self.selected_commit().and_then(|hash| ctx.backend.full_hash(hash).ok()),
+            Focus::Files => self.diff_target().map(|(_, path)| path),
+            Focus::Diff => self.diff_target().map(|(_, path)| format!("{}:{}", path, self.line_at(self.key_row()))),
+        };
+        self.notice = match text {
+            Some(text) if set_clipboard_text(&text) => format!("copied {}", text),
+            Some(_) => "could not copy to the clipboard".to_owned(),
+            None => "nothing to copy here".to_owned(),
+        };
+    }
+
+    // b: who last changed the line at the top of the diff, found by git in a thread.
+    fn blame(&mut self, ctx: &ModeContext) {
+        let (source, path) = match self.diff_target() {
+            Some(key) => key,
+            None => return,
+        };
+        let line = self.line_at(self.key_row());
+        self.notice = format!("blame {}:{} ...", path, line);
+
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let text = match ctx.backend.blame_line(&source, &path, line) {
+                Ok(text) => format!("{}:{}  {}", path, line, text),
+                Err(error) => format!("blame {}:{} failed: {}", path, line, error.trim()),
+            };
+            ctx.event_sender.send_response(ModeResponse::Workspace(Response::Notice(text)));
+        });
+    }
+
+    // B: open the pull request of the commit under the cursor of the list in the browser. The host
+    // is asked in a thread, and some commits have no pull request: the header says so.
+    fn open_pull_request(&mut self, ctx: &ModeContext) {
+        let hash = match self.selected_commit() {
+            Some(hash) => hash.to_owned(),
+            None => {
+                self.notice = "no pull request: this is no commit".to_owned();
+                return;
+            }
+        };
+        self.notice = format!("looking for the pull request of {} ...", hash);
+
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let text = match ctx.backend.pull_request(&hash) {
+                Ok(Some(pr)) => {
+                    let more = if pr.others > 0 { format!(" (+{} more)", pr.others) } else { String::new() };
+                    let what = format!("#{} [{}] {}{}", pr.number, pr.state, pr.title, more);
+                    if open_url(&pr.url) {
+                        format!("opened {}", what)
+                    } else {
+                        format!("could not open the browser for {}", what)
+                    }
+                }
+                Ok(None) => format!("{} has no pull request", hash),
+                Err(error) => format!("pull request of {}: {}", hash, error.trim()),
+            };
+            ctx.event_sender.send_response(ModeResponse::Workspace(Response::Notice(text)));
+        });
+    }
+
     // Open the file of the diff in the editor at the line of a row of the view. The line is the one
     // of the file as it is on the disk now: when the diff is of an older commit the file may have
     // changed since, and the line is only close.
@@ -742,7 +831,7 @@ impl Mode {
             Some(key) => key,
             None => return,
         };
-        let line = self.diff_patch().and_then(|patch| patch.new_line_at(self.side_by_side, row)).unwrap_or(1);
+        let line = self.line_at(row);
 
         // the paths of git have / in them, the editor is told the way Windows writes them
         let relative = path.replace('/', std::path::MAIN_SEPARATOR_STR);
@@ -1192,6 +1281,16 @@ impl ModeTrait for Mode {
             return ModeStatus { pending_input: false };
         }
 
+        // y, b and B work in every pane, unless the filter text is being typed
+        if !self.filter.has_focus() {
+            match (key, self.focus) {
+                (Key::Char('y'), _) => return self.act(|mode| mode.copy_target(ctx)),
+                (Key::Char('b'), Focus::Files | Focus::Diff) => return self.act(|mode| mode.blame(ctx)),
+                (Key::Char('B'), _) => return self.act(|mode| mode.open_pull_request(ctx)),
+                _ => (),
+            }
+        }
+
         let before = self.selected_source();
         let status = match key {
             Key::Mouse(mouse) => self.on_mouse(ctx, mouse),
@@ -1251,6 +1350,7 @@ impl ModeTrait for Mode {
                 evict_all_but(&mut self.files_cache, FILES_CACHE_MAX_LEN, self.tree_source.as_ref());
                 self.files_cache.insert(hash, result.map(Arc::new));
             }
+            Response::Notice(text) => self.notice = text,
             Response::Diff(key, result) => {
                 self.diff_pending = None;
                 evict_all_but(&mut self.diff_cache, DIFF_CACHE_MAX_LEN, self.diff_shown.as_ref());
@@ -1292,17 +1392,17 @@ impl ModeTrait for Mode {
 
         match self.focus {
             Focus::Commits => {
-                let left_help = "[m]mark base [c]checkout [enter]details [f]fetch [p]pull [P]push [g]gerrit [r]reset [R]reset to remote [M]merge";
+                let left_help = "[m]mark base [c]checkout [enter]details [y]copy hash [B]open PR [f]fetch [p]pull [P]push [g]gerrit [r]reset [R]reset to remote [M]merge";
                 let right_help = "[tab/shift+tab]switch pane [o]mine/all [arrows]move [ctrl+f]filter";
                 (name, left_help, right_help)
             }
             Focus::Files => {
-                let left_help = "[enter]open folder/read diff [right]open folder [left]close folder [e]open in zed [/]search diff [v]split/unified";
+                let left_help = "[enter]open folder/read diff [right]open folder [left]close folder [e]open in zed [y]copy path [b]blame [B]open PR [/]search diff [v]split/unified";
                 let right_help = "[tab/shift+tab]switch pane [arrows]move";
                 (name, left_help, right_help)
             }
             Focus::Diff => {
-                let left_help = "[up/down]scroll [left/right]sideways [pgup/pgdn]page [home/end]top/bottom [/]search [n/N]next/prev match []/[]hunk [}/{]file [e]open in zed [v]split/unified";
+                let left_help = "[up/down]scroll [left/right]sideways [pgup/pgdn]page [home/end]top/bottom [/]search [n/N]next/prev match []/[]hunk [}/{]file [e]open in zed [y]copy path:line [b]blame [B]open PR [v]split/unified";
                 let right_help = "[esc]clear search [double click]open in zed [tab]switch";
                 (name, left_help, right_help)
             }

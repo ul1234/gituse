@@ -150,6 +150,26 @@ pub fn open_in_editor(path: &std::path::Path, line: u32) -> bool {
     command.spawn().is_ok()
 }
 
+/// Open a web page in the browser of the system. False when that could not be started.
+pub fn open_url(url: &str) -> bool {
+    #[cfg(windows)]
+    let mut command = {
+        // the same call the shell makes for a link, no command line that would read the & of a URL
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]).creation_flags(0x0800_0000);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+        command.arg(url);
+        command
+    };
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    command.spawn().is_ok()
+}
+
 // ========================================================= UNIX
 
 #[cfg(unix)]

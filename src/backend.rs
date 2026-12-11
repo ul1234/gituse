@@ -7,6 +7,7 @@ use std::{
 use crate::mode::{fuzzy_matches, FilterEntry};
 
 pub mod git;
+pub mod pull_request;
 
 pub type BackendResult<T> = std::result::Result<T, String>;
 
@@ -226,6 +227,13 @@ pub trait Backend: 'static + Send + Sync {
     /// Patch of one of those files.
     /// `untracked` is for a new file of the working tree that git does not know yet.
     fn file_diff(&self, source: &DiffSource, path: &str, untracked: bool) -> BackendResult<String>;
+    /// The full hash of a revision.
+    fn full_hash(&self, revision: &str) -> BackendResult<String>;
+    /// Who last changed a line of the new file of `source` (the line number is the one of that
+    /// file): the commit, the author, the date and the subject in one line.
+    fn blame_line(&self, source: &DiffSource, path: &str, line: u32) -> BackendResult<String>;
+    /// The pull request of a commit on the host of the repository, None when it has none.
+    fn pull_request(&self, revision: &str) -> BackendResult<Option<pull_request::PullRequest>>;
 
     fn branches(&self) -> BackendResult<Vec<BranchEntry>>;
     fn new_branch(&self, name: &str) -> BackendResult<()>;
