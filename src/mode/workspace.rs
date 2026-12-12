@@ -847,9 +847,7 @@ impl Mode {
         };
         let line = self.line_at(row);
 
-        // the paths of git have / in them, the editor is told the way Windows writes them
-        let relative = path.replace('/', std::path::MAIN_SEPARATOR_STR);
-        let full = std::env::current_dir().map(|dir| dir.join(&relative)).unwrap_or_else(|_| relative.into());
+        let full = worktree_file(&path);
         self.notice = if !full.exists() {
             format!("{} is not in the working tree (deleted or renamed)", path)
         } else if !open_in_zed(&full, line) {
@@ -872,12 +870,8 @@ impl Mode {
 
         let (source, path) = self.diff_target()?;
         let row = if self.focus == Focus::Diff { self.diff_scroll } else { 0 };
-        // the line is the one of the file as the diff shows it: in the newer side of the commit
-        let from = match source {
-            DiffSource::Commit(hash) => hash,
-            DiffSource::Range { to, .. } => to,
-            DiffSource::Worktree { .. } => "HEAD".to_owned(),
-        };
+        // the line is the one of the file as the diff shows it: in the newer side
+        let from = source.new_revision().unwrap_or("HEAD").to_owned();
         Some((path, self.line_at(row), from))
     }
 
@@ -1500,12 +1494,7 @@ impl ModeTrait for Mode {
 // shows two files as a diff. A side that git does not have (a new or a deleted file) is empty.
 // The new side of the working tree is the file itself.
 fn write_diff_sides(backend: &dyn Backend, source: &DiffSource, path: &str) -> BackendResult<(PathBuf, PathBuf)> {
-    let (old_rev, new_rev) = match source {
-        DiffSource::Commit(hash) => (format!("{}^", hash), Some(hash.as_str())),
-        DiffSource::Range { from, to, .. } => (format!("{}^", from), Some(to.as_str())),
-        DiffSource::Worktree { from: Some(from), .. } => (format!("{}^", from), None),
-        DiffSource::Worktree { from: None, .. } => ("HEAD".to_owned(), None),
-    };
+    let (old_rev, new_rev) = (source.old_revision(), source.new_revision());
 
     // one folder for each pair of revisions, the sides keep the name of the file for the editor
     // (its language comes from the extension)
@@ -1527,18 +1516,17 @@ fn write_diff_sides(backend: &dyn Backend, source: &DiffSource, path: &str) -> B
     let old = write_side("old", backend.file_at(&old_rev, path).unwrap_or_default())?;
     let new = match new_rev {
         Some(rev) => write_side("new", backend.file_at(rev, path).unwrap_or_default())?,
-        None => {
-            let file = std::env::current_dir()
-                .map_err(|error| error.to_string())?
-                .join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
-            if file.exists() {
-                file
-            } else {
-                write_side("new", String::new())?
-            }
-        }
+        None if worktree_file(path).exists() => worktree_file(path),
+        None => write_side("new", String::new())?,
     };
     Ok((old, new))
+}
+
+// The file of a path of git in the working tree, written the way Windows writes paths (the paths
+// of git have / in them).
+fn worktree_file(path: &str) -> PathBuf {
+    let relative = path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    std::env::current_dir().map(|dir| dir.join(&relative)).unwrap_or_else(|_| relative.into())
 }
 
 // Make room in a cache that is full by dropping all of it but the entry that is on the screen,

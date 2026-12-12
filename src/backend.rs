@@ -64,6 +64,24 @@ impl DiffSource {
     pub fn is_worktree(&self) -> bool {
         matches!(self, Self::Worktree { .. })
     }
+
+    /// The revision of the newer side, None for the working tree.
+    pub fn new_revision(&self) -> Option<&str> {
+        match self {
+            Self::Commit(hash) => Some(hash),
+            Self::Range { to, .. } => Some(to),
+            Self::Worktree { .. } => None,
+        }
+    }
+
+    /// The revision of the older side: the state before the first commit of the source.
+    pub fn old_revision(&self) -> String {
+        match self {
+            Self::Commit(hash) => format!("{}^", hash),
+            Self::Range { from, .. } | Self::Worktree { from: Some(from), .. } => format!("{}^", from),
+            Self::Worktree { from: None, .. } => "HEAD".to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
