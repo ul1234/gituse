@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    backend::{pull_request, Backend, BackendResult, DiffSource, FileStatus, LogEntry, RevisionEntry, BASE_BRANCH},
+    backend::{base_branch, pull_request, Backend, BackendResult, DiffSource, FileStatus, LogEntry, RevisionEntry},
     mode::{
         file_diff::{parse_diff, Patch},
         file_tree::{build_rows, TreeRow, TreeRowKind},
@@ -173,7 +173,7 @@ impl Mode {
         if self.show_all {
             None
         } else {
-            Some(BASE_BRANCH)
+            base_branch()
         }
     }
 
