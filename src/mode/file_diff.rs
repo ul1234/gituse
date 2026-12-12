@@ -357,6 +357,15 @@ impl Patch {
         ahead.or(behind).map(|line| line.new_no)
     }
 
+    /// The first row of the view that stands for the line `line` of the new file, or for a later
+    /// one when that line is not in the diff.
+    pub fn row_of_new_line(&self, split: bool, line: u32) -> Option<usize> {
+        (0..self.row_count(split)).find(|&row| {
+            let (first, second) = self.unified_rows(split, row);
+            second.or(first).map_or(false, |at| self.unified[at].new_no >= line.max(1))
+        })
+    }
+
     // The rows of `unified` that a row of the view shows: the row itself in the unified view, a
     // full row or the line of one side of a pair in the side by side view.
     fn unified_rows(&self, split: bool, row: usize) -> (Option<usize>, Option<usize>) {
@@ -903,6 +912,17 @@ mod tests {
         // a diff that ends with removed lines stands for the last line of the new file
         let patch = parse_diff("@@ -1,2 +1,1 @@\n a\n-b\n");
         assert_eq!(patch.new_line_at(false, 2), Some(1));
+    }
+
+    #[test]
+    fn a_line_of_the_new_file_is_found_in_the_rows() {
+        let patch = parse_diff("@@ -8,3 +10,3 @@\n a\n-b\n+c\n d\n");
+        // c is line 11, on the row of its pair in the split view
+        assert_eq!(patch.row_of_new_line(false, 11), Some(3));
+        assert_eq!(patch.row_of_new_line(true, 11), Some(2));
+        // a line that is not in the diff stands for the next one that is
+        assert_eq!(patch.row_of_new_line(false, 1), Some(1));
+        assert_eq!(patch.row_of_new_line(false, 13), None);
     }
 
     #[test]

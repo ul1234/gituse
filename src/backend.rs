@@ -29,6 +29,30 @@ pub fn base_branch() -> Option<&'static str> {
     })
 }
 
+/// How the patch of a file is made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DiffOptions {
+    /// Leave out the lines that differ in white space only.
+    pub ignore_space: bool,
+    /// The whole file, not only the lines around the changes.
+    pub full_file: bool,
+}
+
+impl DiffOptions {
+    /// The arguments of "git diff" and "git show" that make these options.
+    pub fn args(&self) -> Vec<&'static str> {
+        let mut args = Vec::new();
+        if self.ignore_space {
+            args.push("-w");
+        }
+        // a context longer than any file is the whole file
+        if self.full_file {
+            args.push("--unified=1000000");
+        }
+        args
+    }
+}
+
 /// What the list of commits is about.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub enum LogScope {
@@ -278,7 +302,7 @@ pub trait Backend: 'static + Send + Sync {
     fn changed_files(&self, source: &DiffSource) -> BackendResult<Vec<RevisionEntry>>;
     /// Patch of one of those files.
     /// `untracked` is for a new file of the working tree that git does not know yet.
-    fn file_diff(&self, source: &DiffSource, path: &str, untracked: bool) -> BackendResult<String>;
+    fn file_diff(&self, source: &DiffSource, path: &str, untracked: bool, options: DiffOptions) -> BackendResult<String>;
     /// The text of a file as it is in a revision.
     fn file_at(&self, revision: &str, path: &str) -> BackendResult<String>;
     /// The full hash of a revision.
@@ -345,5 +369,17 @@ pub fn backend_from_current_repository() -> Option<(PathBuf, Arc<dyn Backend>)> 
         Some((root, Arc::new(git)))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_options_make_git_arguments() {
+        assert_eq!(DiffOptions { ignore_space: false, full_file: false }.args(), Vec::<&str>::new());
+        assert_eq!(DiffOptions { ignore_space: true, full_file: false }.args(), ["-w"]);
+        assert_eq!(DiffOptions { ignore_space: true, full_file: true }.args(), ["-w", "--unified=1000000"]);
     }
 }

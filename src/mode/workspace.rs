@@ -9,7 +9,10 @@ use std::{
 };
 
 use crate::{
-    backend::{base_branch, pull_request, Backend, BackendResult, DiffSource, FileStatus, LogEntry, LogScope, RevisionEntry},
+    backend::{
+        base_branch, pull_request, Backend, BackendResult, DiffOptions, DiffSource, FileStatus, LogEntry, LogScope,
+        RevisionEntry,
+    },
     mode::{
         file_diff::{parse_diff, Patch},
         file_tree::{build_rows, TreeRow, TreeRowKind},
@@ -55,8 +58,8 @@ pub enum Response {
     Refresh(BackendResult<(usize, Vec<LogEntry>)>),
     // the changed files of one source
     Files(DiffSource, BackendResult<Vec<RevisionEntry>>),
-    // the diff of one file of one commit
-    Diff(DiffKey, BackendResult<Patch>),
+    // the diff of one file of one commit, made with these options
+    Diff(DiffKey, DiffOptions, BackendResult<Patch>),
     // the text for the header, the answer of something that was asked from a thread
     Notice(String),
 }
@@ -156,8 +159,18 @@ pub struct Mode {
     diff_scroll: usize,
     // cells of the code that are scrolled out on the left (long lines)
     diff_hscroll: usize,
-    // true: old and new file side by side, false: one column like "git diff"
-    side_by_side: bool,
+    // true: one column like "git diff", false: old and new file side by side (what it starts with)
+    unified: bool,
+    // true: lines that differ in white space only are shown, false: they are left out (what it
+    // starts with)
+    show_space: bool,
+    // true: the diff has the whole file, not only the lines around the changes
+    full_file: bool,
+    // true: only the diff is drawn, as large as the screen
+    zoom: bool,
+    // The line of the new file the view was at when the diff was made again with other options:
+    // the view goes back to it when the new diff comes.
+    keep_line: Option<u32>,
     // text searched for in the diff, it stays marked in the code until it is cleared with Esc
     search: ReadLine,
     // while the text is being typed: the row of the diff the search started from, Esc goes back
@@ -180,6 +193,23 @@ struct LogQuery {
 }
 
 impl Mode {
+    fn side_by_side(&self) -> bool {
+        !self.unified
+    }
+
+    fn diff_options(&self) -> DiffOptions {
+        DiffOptions { ignore_space: !self.show_space, full_file: self.full_file }
+    }
+
+    // How the panes lie on the screen.
+    fn layout(&self, viewport_size: (u16, u16)) -> Layout {
+        if self.zoom {
+            Layout::zoomed(viewport_size)
+        } else {
+            Layout::new(viewport_size)
+        }
+    }
+
     fn query(&self) -> LogQuery {
         LogQuery { base: self.base(), scope: self.scope.clone() }
     }
@@ -206,7 +236,7 @@ impl Mode {
 
     // Rows of the commit pane that can hold commits (the filter text takes one row).
     fn visible_height(&self, ctx: &ModeContext) -> usize {
-        let rows = commit_list_height(Layout::new(ctx.viewport_size).commits.inner_height());
+        let rows = commit_list_height(self.layout(ctx.viewport_size).commits.inner_height());
         if self.filter.is_filtering() {
             rows.saturating_sub(1)
         } else {
@@ -317,7 +347,7 @@ impl Mode {
                     |row: &TreeRow| matches!(&row.kind, TreeRowKind::File { path, .. } if Some(path) == wanted.as_ref());
                 let first_file = self.tree_rows.iter().position(|row| matches!(row.kind, TreeRowKind::File { .. }));
                 self.file_select.cursor = self.tree_rows.iter().position(is_wanted).or(first_file).unwrap_or(0);
-                self.file_select.show_cursor(Layout::new(ctx.viewport_size).files.inner_height());
+                self.file_select.show_cursor(self.layout(ctx.viewport_size).files.inner_height());
             }
             return;
         }
@@ -362,7 +392,7 @@ impl Mode {
 
     // Rows of the diff that is shown, 0 when there is none.
     fn diff_len(&self) -> usize {
-        self.diff_patch().map_or(0, |patch| patch.row_count(self.side_by_side))
+        self.diff_patch().map_or(0, |patch| patch.row_count(self.side_by_side()))
     }
 
     // Show the diff from its top left corner, the jumps of the search are forgotten.
@@ -370,6 +400,7 @@ impl Mode {
         self.diff_scroll = 0;
         self.diff_hscroll = 0;
         self.jump_row = None;
+        self.keep_line = None;
     }
 
     // Keep the diff pane in step with the file under the cursor, like `sync_files` does for the
@@ -395,14 +426,15 @@ impl Mode {
                 self.tree_rows.get(self.file_select.cursor),
                 Some(TreeRow { kind: TreeRowKind::File { status: FileStatus::Untracked, .. }, .. })
             );
+            let options = self.diff_options();
             let ctx = ctx.clone();
             thread::spawn(move || {
-                let result = ctx.backend.file_diff(&key.0, &key.1, untracked).map(|text| {
+                let result = ctx.backend.file_diff(&key.0, &key.1, untracked, options).map(|text| {
                     let mut patch = parse_diff(&text);
                     patch.highlight(&key.1);
                     patch
                 });
-                ctx.event_sender.send_response(ModeResponse::Workspace(Response::Diff(key, result)));
+                ctx.event_sender.send_response(ModeResponse::Workspace(Response::Diff(key, options, result)));
             });
         }
     }
@@ -559,7 +591,7 @@ impl Mode {
     }
 
     fn on_key_files(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
-        let available_height = Layout::new(ctx.viewport_size).files.inner_height();
+        let available_height = self.layout(ctx.viewport_size).files.inner_height();
         // the toggle actions of the select menu (space, a) are not used here
         let before = self.file_select.cursor;
         self.file_select.on_key(self.tree_rows.len(), available_height, key);
@@ -589,7 +621,7 @@ impl Mode {
     }
 
     fn on_key_diff(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
-        let height = Layout::new(ctx.viewport_size).diff.inner_height();
+        let height = self.layout(ctx.viewport_size).diff.inner_height();
 
         // the other keys that scroll, as in the lists
         let scroll_key = match key {
@@ -603,10 +635,10 @@ impl Mode {
 
         // Right and Left move the code sideways, for lines that are longer than the pane. They
         // stop at the edges and never change the pane, it would be too easy to do by mistake.
-        let width = Layout::new(ctx.viewport_size).diff.inner_width();
+        let width = self.layout(ctx.viewport_size).diff.inner_width();
         match key {
             Key::Right => {
-                let max = self.diff_patch().map_or(0, |patch| patch.max_hscroll(self.side_by_side, width));
+                let max = self.diff_patch().map_or(0, |patch| patch.max_hscroll(self.side_by_side(), width));
                 self.diff_hscroll = (self.diff_hscroll + HSCROLL_STEP).min(max);
             }
             Key::Left => self.diff_hscroll = self.diff_hscroll.saturating_sub(HSCROLL_STEP),
@@ -631,16 +663,33 @@ impl Mode {
         ModeStatus { pending_input: key == Key::Left || clears_search }
     }
 
+    // The options of the diff were changed: forget the diffs, they were made with the old ones,
+    // and keep the place the view is at.
+    fn remake_diffs(&mut self) {
+        self.keep_line = self.diff_target().map(|_| self.line_at(self.diff_scroll));
+        self.diff_cache.clear();
+    }
+
+    // Put the line the view was at before the diff was made again at the top of the pane.
+    fn scroll_back_to_kept_line(&mut self, ctx: &ModeContext) {
+        if let Some(line) = self.keep_line.take() {
+            let row = self.diff_patch().and_then(|patch| patch.row_of_new_line(self.side_by_side(), line));
+            let height = self.layout(ctx.viewport_size).diff.inner_height();
+            self.diff_scroll = row.unwrap_or(0).min(self.diff_len().saturating_sub(height));
+        }
+    }
+
     // Show the row of the diff at the top of the pane, as far as the last page stays full.
     fn show_diff_row(&mut self, ctx: &ModeContext, row: usize) {
-        let height = Layout::new(ctx.viewport_size).diff.inner_height();
+        let height = self.layout(ctx.viewport_size).diff.inner_height();
         self.diff_scroll = row.min(self.diff_len().saturating_sub(height));
         self.jump_row = Some(row);
     }
 
     // Go to the first row from `start` on that has the searched text. False when there is none.
     fn find_row(&mut self, ctx: &ModeContext, start: usize, forward: bool) -> bool {
-        let row = self.diff_patch().and_then(|patch| patch.find_row(self.side_by_side, self.search.input(), start, forward));
+        let row =
+            self.diff_patch().and_then(|patch| patch.find_row(self.side_by_side(), self.search.input(), start, forward));
         if let Some(row) = row {
             self.show_diff_row(ctx, row);
         }
@@ -650,7 +699,7 @@ impl Mode {
     // The row the keys that jump in the diff look from: the one after (or before) the last jump,
     // or the top of the pane when that row was scrolled out of it. None is above the first row.
     fn jump_start(&self, ctx: &ModeContext, forward: bool) -> Option<usize> {
-        let height = Layout::new(ctx.viewport_size).diff.inner_height();
+        let height = self.layout(ctx.viewport_size).diff.inner_height();
         let on_screen = self.jump_row.filter(|&row| row >= self.diff_scroll && row < self.diff_scroll + height);
         match (forward, on_screen) {
             (true, Some(row)) => Some(row + 1),
@@ -676,7 +725,7 @@ impl Mode {
     fn jump_hunk(&mut self, ctx: &ModeContext, forward: bool) {
         let start = self.jump_start(ctx, forward);
         let row =
-            start.and_then(|start| self.diff_patch().and_then(|patch| patch.find_hunk(self.side_by_side, start, forward)));
+            start.and_then(|start| self.diff_patch().and_then(|patch| patch.find_hunk(self.side_by_side(), start, forward)));
         match row {
             Some(row) => self.show_diff_row(ctx, row),
             None => self.notice = format!("no hunk {}", if forward { "below" } else { "above" }),
@@ -787,7 +836,7 @@ impl Mode {
 
     // The line of the new file that a row of the diff stands for.
     fn line_at(&self, row: usize) -> u32 {
-        self.diff_patch().and_then(|patch| patch.new_line_at(self.side_by_side, row)).unwrap_or(1)
+        self.diff_patch().and_then(|patch| patch.new_line_at(self.side_by_side(), row)).unwrap_or(1)
     }
 
     // y: put on the clipboard what the pane has under its cursor: the hash of the commit, the path
@@ -892,6 +941,7 @@ impl Mode {
         self.notice = if line { format!("history of {}:{}", path, number) } else { format!("history of {}", path) };
         self.scope = if line { LogScope::Line { path, line: number, from } } else { LogScope::File(path) };
         self.focus = Focus::Commits;
+        self.zoom = false;
         self.reload(ctx);
     }
 
@@ -968,7 +1018,7 @@ impl Mode {
     // selects text of the pane, which is put on the clipboard when the button goes up. The wheel
     // scrolls the pane under the mouse, it does not take the keys.
     fn on_mouse(&mut self, ctx: &ModeContext, mouse: MouseEvent) -> ModeStatus {
-        let layout = Layout::new(ctx.viewport_size);
+        let layout = self.layout(ctx.viewport_size);
 
         // while the filter text is typed the keys belong to it
         if self.filter.has_focus() {
@@ -1168,7 +1218,13 @@ impl Mode {
 
         // the file name first: the title is cut on the right when the path is long
         let name = key.1.rsplit('/').next().unwrap_or(&key.1);
-        let view = if self.side_by_side { "split" } else { "unified" };
+        let mut view = if self.side_by_side() { "split" } else { "unified" }.to_owned();
+        if !self.show_space {
+            view.push_str(", -w");
+        }
+        if self.full_file {
+            view.push_str(", full");
+        }
         let shifted = if self.diff_hscroll > 0 { format!(", col {}", self.diff_hscroll) } else { String::new() };
         let found = if self.search.input().is_empty() { String::new() } else { format!(", /{}", self.search.input()) };
         format!("Diff ({}{}{}): {}  {}", view, found, shifted, name, key.1)
@@ -1183,7 +1239,12 @@ impl Mode {
         };
 
         match self.diff_cache.get(&key) {
-            Some(Ok(patch)) if self.side_by_side => {
+            // git has nothing to show when the changes are white space only and that is left out
+            Some(Ok(patch)) if patch.row_count(self.side_by_side()) == 0 => {
+                let text = if self.show_space { "no changes" } else { "no changes apart from white space (W shows them)" };
+                vec![Line::plain(Color::DarkGray, text)]
+            }
+            Some(Ok(patch)) if self.side_by_side() => {
                 patch.split_lines(self.diff_scroll, height, width, self.diff_hscroll, self.search.input())
             }
             Some(Ok(patch)) => patch.unified_lines(self.diff_scroll, height, width, self.diff_hscroll, self.search.input()),
@@ -1333,7 +1394,7 @@ impl ModeTrait for Mode {
 
         // Tab moves the keys on to the next pane clockwise (files, diff, commits), Shift+Tab
         // counterclockwise, unless the filter text is being typed
-        if matches!(key, Key::Tab | Key::BackTab) && !self.filter.has_focus() {
+        if matches!(key, Key::Tab | Key::BackTab) && !self.filter.has_focus() && !self.zoom {
             self.focus = match (self.focus, key == Key::Tab) {
                 (Focus::Files, true) | (Focus::Commits, false) => Focus::Diff,
                 (Focus::Diff, true) | (Focus::Files, false) => Focus::Commits,
@@ -1344,8 +1405,30 @@ impl ModeTrait for Mode {
 
         // v switches the diff between unified and side by side, from any pane
         if key == Key::Char('v') && !self.filter.has_focus() {
-            self.side_by_side = !self.side_by_side;
+            self.unified = !self.unified;
             self.reset_diff_view();
+            return ModeStatus { pending_input: false };
+        }
+
+        // W shows or hides the changes of white space, F the whole file or only the changes and
+        // the lines around them: the diff is made again
+        if !self.filter.has_focus() && matches!(key, Key::Char('W' | 'F')) {
+            if key == Key::Char('W') {
+                self.show_space = !self.show_space;
+            } else {
+                self.full_file = !self.full_file;
+            }
+            self.remake_diffs();
+            self.sync(ctx);
+            return ModeStatus { pending_input: false };
+        }
+
+        // z gives all the room to the diff, and takes it back
+        if key == Key::Char('z') && !self.filter.has_focus() {
+            self.zoom = !self.zoom;
+            if self.zoom {
+                self.focus = Focus::Diff;
+            }
             return ModeStatus { pending_input: false };
         }
 
@@ -1419,10 +1502,17 @@ impl ModeTrait for Mode {
                 self.files_cache.insert(hash, result.map(Arc::new));
             }
             Response::Notice(text) => self.notice = text,
-            Response::Diff(key, result) => {
+            Response::Diff(key, options, result) => {
                 self.diff_pending = None;
-                evict_all_but(&mut self.diff_cache, DIFF_CACHE_MAX_LEN, self.diff_shown.as_ref());
-                self.diff_cache.insert(key, result.map(Arc::new));
+                // an answer made with options that were changed since is no use, the diff is asked
+                // for again below
+                if options == self.diff_options() {
+                    evict_all_but(&mut self.diff_cache, DIFF_CACHE_MAX_LEN, self.diff_shown.as_ref());
+                    self.diff_cache.insert(key.clone(), result.map(Arc::new));
+                    if self.diff_shown.as_ref() == Some(&key) {
+                        self.scroll_back_to_kept_line(ctx);
+                    }
+                }
             }
         }
 
@@ -1471,18 +1561,25 @@ impl ModeTrait for Mode {
                 (name, left_help, right_help)
             }
             Focus::Diff => {
-                let left_help = "[/]search [n/N]match []/[]hunk [}/{]file [v]split/unified";
-                let right_help = "[e/d/dbl-click]zed [y]copy [B]PR [h/H]history [esc]clear [tab]pane";
+                let left_help = "[/]search [n/N]match []/[]hunk [}/{]file [v]split [F]full [W]space [z]zoom";
+                let right_help = if self.zoom {
+                    "[z]back [e/d/dbl-click]zed [y]copy [B]PR [h/H]history [esc]clear"
+                } else {
+                    "[e/d/dbl-click]zed [y]copy [B]PR [h/H]history [esc]clear [tab]pane"
+                };
                 (name, left_help, right_help)
             }
         }
     }
 
     fn draw(&self, drawer: &mut Drawer) {
-        let layout = Layout::new(drawer.viewport_size);
+        let layout = self.layout(drawer.viewport_size);
 
         for pane in PANES {
             let rect = Self::pane_rect(&layout, pane);
+            if rect.w == 0 {
+                continue;
+            }
             let mut lines = self.pane_lines(pane, &layout);
             self.paint_selection(pane, rect, &mut lines);
             drawer.pane(rect, &self.pane_title(pane), self.focus == pane, &lines);

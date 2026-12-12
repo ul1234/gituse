@@ -5,8 +5,8 @@ use std::{
 };
 
 use super::{
-    Backend, BackendResult, BranchEntry, DiffSource, FileStatus, LogEntry, LogScope, Process, RevisionEntry, RevisionInfo,
-    StashEntry, StatusInfo, TagEntry,
+    Backend, BackendResult, BranchEntry, DiffOptions, DiffSource, FileStatus, LogEntry, LogScope, Process, RevisionEntry,
+    RevisionInfo, StashEntry, StatusInfo, TagEntry,
 };
 
 //use crate::tool;
@@ -408,7 +408,7 @@ impl Backend for Git {
         }
     }
 
-    fn file_diff(&self, source: &DiffSource, path: &str, untracked: bool) -> BackendResult<String> {
+    fn file_diff(&self, source: &DiffSource, path: &str, untracked: bool, options: DiffOptions) -> BackendResult<String> {
         // A new file that is not added yet is in no revision: show all of it as added.
         if untracked {
             return Process::spawn("git", &["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", path])?
@@ -418,33 +418,23 @@ impl Backend for Git {
         // Same sides as `changed_files`, so the patch is against the same state as the file list.
         // --no-color and --no-ext-diff keep a user config from adding escapes or running another
         // tool.
+        let extra = options.args();
         match source {
             DiffSource::Commit(revision) => {
-                let patch = Process::spawn(
-                    "git",
-                    &[
-                        "show",
-                        "--first-parent",
-                        "--format=",
-                        "--no-renames",
-                        "--no-color",
-                        "--no-ext-diff",
-                        revision,
-                        "--",
-                        path,
-                    ],
-                )?
-                .wait()?;
+                let mut args = vec!["show", "--first-parent", "--format=", "--no-renames", "--no-color", "--no-ext-diff"];
+                args.extend_from_slice(&extra);
+                args.extend_from_slice(&[revision, "--", path]);
+                let patch = Process::spawn("git", &args)?.wait()?;
                 Ok(complete_hunk_names(patch, &format!("{}^:{}", revision, path)))
             }
             DiffSource::Range { from, to, .. } => {
                 let from = &before(from);
-                let patch = diff_patch(&[from, to], path)?;
+                let patch = diff_patch(&[from, to], path, &extra)?;
                 Ok(complete_hunk_names(patch, &format!("{}:{}", from, path)))
             }
             DiffSource::Worktree { from, .. } => {
                 let base = &base_of_worktree(from.as_deref());
-                let patch = diff_patch(&[base], path)?;
+                let patch = diff_patch(&[base], path, &extra)?;
                 Ok(complete_hunk_names(patch, &format!("{}:{}", base, path)))
             }
         }
@@ -552,8 +542,9 @@ fn before(revision: &str) -> String {
 
 // The patch of one file between two revisions, or the first revision and the working tree when
 // there is only one.
-fn diff_patch(revisions: &[&str], path: &str) -> BackendResult<String> {
+fn diff_patch(revisions: &[&str], path: &str, extra: &[&str]) -> BackendResult<String> {
     let mut args = vec!["diff", "--no-renames", "--no-color", "--no-ext-diff"];
+    args.extend_from_slice(extra);
     args.extend_from_slice(revisions);
     args.extend_from_slice(&["--", path]);
     Process::spawn("git", &args)?.wait()

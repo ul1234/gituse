@@ -178,6 +178,15 @@ impl Layout {
             diff: Rect { x: left_w, y: body_y, w: right_w, h: body_h },
         }
     }
+
+    /// Only the diff, as large as the body of the screen. The other panes have no cell, nothing
+    /// is drawn in them and no click is in them.
+    pub fn zoomed(viewport_size: (u16, u16)) -> Self {
+        let layout = Self::new(viewport_size);
+        let none = Rect { x: 0, y: layout.files.y, w: 0, h: 0 };
+        let diff = Rect { x: 0, y: layout.files.y, w: viewport_size.0, h: layout.files.h + layout.commits.h };
+        Self { files: none, commits: none, diff }
+    }
 }
 
 /// A piece of text of one color, part of a pane row.
