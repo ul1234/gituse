@@ -11,34 +11,22 @@ pub mod pull_request;
 
 pub type BackendResult<T> = std::result::Result<T, String>;
 
-/// Branch that holds the shared history (tot) of the cue repository.
-const PREFERRED_BASE_BRANCH: &str = "origin/lte_cue_system_int";
-
 /// Branch that holds the shared history (tot). The "mine" view of the workspace hides every
 /// commit that is already reachable from it, and the merge commits that brought it in.
 /// This is the cue branch when the repository has it, else the default branch of the remote
-/// (what "origin/HEAD" points at), else None: any other repository has no such branch, and
-/// then the "mine" view is the whole history. Found once, the branches do not change while the
-/// program runs.
+/// ("origin/HEAD", git log takes it as a branch name), else None: any other repository has no
+/// such branch, and then the "mine" view is the whole history. Found once, the branches do not
+/// change while the program runs.
 pub fn base_branch() -> Option<&'static str> {
-    static BASE: OnceLock<Option<String>> = OnceLock::new();
-    BASE.get_or_init(|| {
-        let exists = |name: &str| {
+    const CANDIDATES: &[&str] = &["origin/lte_cue_system_int", "origin/HEAD"];
+
+    static BASE: OnceLock<Option<&'static str>> = OnceLock::new();
+    *BASE.get_or_init(|| {
+        CANDIDATES.iter().copied().find(|name| {
             let commit = format!("{}^{{commit}}", name);
             Process::spawn("git", &["rev-parse", "--verify", "--quiet", &commit]).and_then(Process::wait).is_ok()
-        };
-        if exists(PREFERRED_BASE_BRANCH) {
-            return Some(PREFERRED_BASE_BRANCH.to_owned());
-        }
-        // "origin/HEAD" is a symbolic ref, "origin/main" is the name that git log understands
-        // and that the user knows.
-        let head = Process::spawn("git", &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
-            .and_then(Process::wait)
-            .ok()?;
-        let head = head.trim();
-        (!head.is_empty() && exists(head)).then(|| head.to_owned())
+        })
     })
-    .as_deref()
 }
 
 /// Hash of the virtual first entry of the commit list, the uncommitted changes. It is no hex, so
