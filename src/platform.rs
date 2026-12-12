@@ -157,6 +157,13 @@ pub fn open_in_zed(path: &std::path::Path, line: u32) -> bool {
     spawn_detached(command)
 }
 
+/// Show two files in Zed as a diff, `old` on the left. False when the tool could not be started.
+pub fn open_zed_diff(old: &std::path::Path, new: &std::path::Path) -> bool {
+    let mut command = std::process::Command::new("zed");
+    command.arg("--diff").arg(old).arg(new);
+    spawn_detached(command)
+}
+
 /// Open a web page in the browser of the system. False when that could not be started.
 pub fn open_url(url: &str) -> bool {
     // on Windows the call the shell makes for a link, no command line that would read the & of a URL

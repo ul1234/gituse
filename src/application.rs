@@ -167,11 +167,15 @@ fn handle_event(
     Some(true)
 }
 
-pub fn run(platform_event_reader: PlatformEventReader, backend: Arc<dyn Backend>) {
+pub fn run(platform_event_reader: PlatformEventReader, backend: Arc<dyn Backend>, editor: Option<EditorPos>) {
     let (event_sender, event_receiver) = mpsc::channel();
 
-    let mut ctx =
-        ModeContext { backend, event_sender: EventSender(event_sender.clone()), viewport_size: Platform::terminal_size() };
+    let mut ctx = ModeContext {
+        backend,
+        event_sender: EventSender(event_sender.clone()),
+        viewport_size: Platform::terminal_size(),
+        editor,
+    };
 
     let _ = thread::spawn(move || {
         terminal_event_loop(platform_event_reader, event_sender);

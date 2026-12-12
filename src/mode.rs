@@ -1,5 +1,5 @@
 use bounded_vec_deque::BoundedVecDeque;
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use crate::{application::EventSender, backend::Backend, platform::Key, tool::*, ui::Drawer};
 
@@ -225,11 +225,36 @@ pub trait ModeTrait {
     fn draw(&self, drawer: &mut Drawer);
 }
 
+/// The place in a file the editor was at when the program was started from it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct EditorPos {
+    /// Path from the root of the repository, with / in it as git writes it.
+    pub path: String,
+    pub line: u32,
+}
+impl EditorPos {
+    /// None when the file is not in the repository at `root`, or is not there at all.
+    pub fn new(root: &Path, file: &str, line: u32) -> Option<Self> {
+        // Both sides are resolved, so that links and the spelling of the drive and the folders
+        // do not matter. A path that is not absolute is no place the editor can have told.
+        let file = Path::new(file);
+        if !file.is_absolute() {
+            return None;
+        }
+        let file = file.canonicalize().ok()?;
+        let relative = file.strip_prefix(root.canonicalize().ok()?).ok()?;
+        let names: Vec<_> = relative.components().map(|part| part.as_os_str().to_string_lossy()).collect();
+        Some(Self { path: names.join("/"), line: line.max(1) })
+    }
+}
+
 #[derive(Clone)]
 pub struct ModeContext {
     pub backend: Arc<dyn Backend>,
     pub event_sender: EventSender,
     pub viewport_size: (u16, u16),
+    /// Where the editor was, when the program was started with it.
+    pub editor: Option<EditorPos>,
 }
 
 pub struct ModeStatus {
@@ -503,4 +528,27 @@ pub fn fuzzy_matches(text: &str, pattern: &str) -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_place_is_a_path_from_the_root() {
+        let root = std::env::current_dir().unwrap();
+        let file = root.join("src").join("mode.rs");
+        let editor = EditorPos::new(&root, file.to_str().unwrap(), 0).unwrap();
+        assert_eq!(editor, EditorPos { path: "src/mode.rs".to_owned(), line: 1 });
+    }
+
+    #[test]
+    fn editor_place_outside_the_repository_is_none() {
+        let root = std::env::current_dir().unwrap();
+        let outside = std::env::temp_dir();
+        assert_eq!(EditorPos::new(&root, outside.to_str().unwrap(), 5), None);
+        // a relative path, or the "none" a task puts where it has no file, is no place
+        assert_eq!(EditorPos::new(&root, "none", 5), None);
+        assert_eq!(EditorPos::new(&root, "src/mode.rs", 5), None);
+    }
 }

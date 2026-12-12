@@ -5,8 +5,8 @@ use std::{
 };
 
 use super::{
-    Backend, BackendResult, BranchEntry, DiffSource, FileStatus, LogEntry, Process, RevisionEntry, RevisionInfo, StashEntry,
-    StatusInfo, TagEntry,
+    Backend, BackendResult, BranchEntry, DiffSource, FileStatus, LogEntry, LogScope, Process, RevisionEntry, RevisionInfo,
+    StashEntry, StatusInfo, TagEntry,
 };
 
 //use crate::tool;
@@ -198,23 +198,49 @@ impl Backend for Git {
         Ok((skip, parse_log(&output)))
     }
 
-    fn log_since(&self, skip: usize, len: usize, base: Option<&str>) -> BackendResult<(usize, Vec<LogEntry>)> {
-        let base = match base {
-            Some(base) => base,
-            None => return self.log(skip, len),
-        };
+    fn log_since(
+        &self,
+        skip: usize,
+        len: usize,
+        base: Option<&str>,
+        scope: &LogScope,
+    ) -> BackendResult<(usize, Vec<LogEntry>)> {
+        if base.is_none() && *scope == LogScope::Whole {
+            return self.log(skip, len);
+        }
 
         let skip_text = skip.to_string();
         let len = len.to_string();
-        // "base..HEAD" is what HEAD has and base has not. This drops every tot commit that came
+        // the commits are counted back from here: HEAD, or the revision a line was looked at in
+        let tip = match scope {
+            LogScope::Line { from, .. } => from.as_str(),
+            _ => "HEAD",
+        };
+        // "base..tip" is what tip has and base has not. This drops every tot commit that came
         // in with a merge, and --no-merges drops the merge commits themselves.
-        let range = format!("{}..HEAD", base);
-        let output = Process::spawn(
-            "git",
-            &["log", "--decorate", "--no-merges", "--skip", &skip_text, "--max-count", &len, LOG_TEMPLATE, &range],
-        )?
-        .wait()?;
+        let range = match base {
+            Some(base) => format!("{}..{}", base, tip),
+            None => tip.to_owned(),
+        };
+        let line_range = match scope {
+            LogScope::Line { path, line, .. } => format!("{0},{0}:{1}", line, path),
+            _ => String::new(),
+        };
 
+        let mut args = vec!["log", "--decorate", "--no-merges", "--skip", &skip_text, "--max-count", &len, LOG_TEMPLATE];
+        match scope {
+            LogScope::Whole => (),
+            // --follow goes on past the rename that gave the file its name
+            LogScope::File(_) => args.push("--follow"),
+            // only the commits are wanted, not the patch git prints for a line range
+            LogScope::Line { .. } => args.extend(["-L", &line_range, "--no-patch"]),
+        }
+        args.push(&range);
+        if let LogScope::File(path) = scope {
+            args.extend(["--", path]);
+        }
+
+        let output = Process::spawn("git", &args)?.wait()?;
         Ok((skip, parse_log(&output)))
     }
 
@@ -422,6 +448,10 @@ impl Backend for Git {
                 Ok(complete_hunk_names(patch, &format!("{}:{}", base, path)))
             }
         }
+    }
+
+    fn file_at(&self, revision: &str, path: &str) -> BackendResult<String> {
+        Process::spawn("git", &["show", &format!("{}:{}", revision, path)])?.wait()
     }
 
     fn full_hash(&self, revision: &str) -> BackendResult<String> {
@@ -689,6 +719,27 @@ mod tests {
         // no line above matches: the patch stays as it is
         let done = complete_hunk_names_from(&patch, "other\nlines\n");
         assert_eq!(done, patch);
+    }
+
+    // The tests below ask the repository of this program, it has history for these files.
+    #[test]
+    fn history_of_a_file_lists_commits() {
+        let (_, commits) = Git.log_since(0, 5, None, &LogScope::File("Cargo.toml".to_owned())).unwrap();
+        assert!(!commits.is_empty() && commits.iter().all(|commit| !commit.hash.is_empty()));
+    }
+
+    #[test]
+    fn history_of_a_line_lists_commits_without_patch() {
+        let scope = LogScope::Line { path: "Cargo.toml".to_owned(), line: 1, from: "HEAD".to_owned() };
+        let (_, commits) = Git.log_since(0, 5, None, &scope).unwrap();
+        // a patch in the output would show as rows that are no commit
+        assert!(!commits.is_empty() && commits.iter().all(|commit| !commit.hash.is_empty() && !commit.date.is_empty()));
+    }
+
+    #[test]
+    fn a_line_that_is_not_in_the_file_is_an_error() {
+        let scope = LogScope::Line { path: "Cargo.toml".to_owned(), line: 100000, from: "HEAD".to_owned() };
+        assert!(Git.log_since(0, 5, None, &scope).is_err());
     }
 
     #[test]

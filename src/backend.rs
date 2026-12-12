@@ -29,6 +29,19 @@ pub fn base_branch() -> Option<&'static str> {
     })
 }
 
+/// What the list of commits is about.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub enum LogScope {
+    /// Every commit.
+    #[default]
+    Whole,
+    /// The commits that changed a file, renames of it followed.
+    File(String),
+    /// The commits that changed one line of a file. The line is counted in the file as it is in the
+    /// revision `from`, and the commits are those that lead to it.
+    Line { path: String, line: u32, from: String },
+}
+
 /// Hash of the virtual first entry of the commit list, the uncommitted changes. It is no hex, so
 /// it can not be the hash of a commit.
 const WORKTREE_HASH: &str = "worktree";
@@ -218,8 +231,15 @@ pub trait Backend: 'static + Send + Sync {
 
     fn log(&self, start: usize, len: usize) -> BackendResult<(usize, Vec<LogEntry>)>;
     /// Same as `log`, but with `base` set only the commits that are in HEAD and not in `base`
-    /// are listed, without merge commits and without the graph.
-    fn log_since(&self, start: usize, len: usize, base: Option<&str>) -> BackendResult<(usize, Vec<LogEntry>)>;
+    /// are listed, without merge commits and without the graph. With a `scope` that is not the
+    /// whole history it is the same: only the commits of the scope are listed.
+    fn log_since(
+        &self,
+        start: usize,
+        len: usize,
+        base: Option<&str>,
+        scope: &LogScope,
+    ) -> BackendResult<(usize, Vec<LogEntry>)>;
     fn checkout(&self, revision: &str) -> BackendResult<()>;
     fn merge(&self, revision: &str) -> BackendResult<()>;
     fn fetch(&self) -> BackendResult<()>;
@@ -241,6 +261,8 @@ pub trait Backend: 'static + Send + Sync {
     /// Patch of one of those files.
     /// `untracked` is for a new file of the working tree that git does not know yet.
     fn file_diff(&self, source: &DiffSource, path: &str, untracked: bool) -> BackendResult<String>;
+    /// The text of a file as it is in a revision.
+    fn file_at(&self, revision: &str, path: &str) -> BackendResult<String>;
     /// The full hash of a revision.
     fn full_hash(&self, revision: &str) -> BackendResult<String>;
     /// The URL of the remote the repository comes from.

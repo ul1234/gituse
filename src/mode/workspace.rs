@@ -1,20 +1,22 @@
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     hash::Hash,
     ops::Deref,
+    path::PathBuf,
     sync::Arc,
     thread,
 };
 
 use crate::{
-    backend::{base_branch, pull_request, Backend, BackendResult, DiffSource, FileStatus, LogEntry, RevisionEntry},
+    backend::{base_branch, pull_request, Backend, BackendResult, DiffSource, FileStatus, LogEntry, LogScope, RevisionEntry},
     mode::{
         file_diff::{parse_diff, Patch},
         file_tree::{build_rows, TreeRow, TreeRowKind},
         selection::Selection,
         *,
     },
-    platform::{open_in_zed, open_url, set_clipboard_text, Key, MouseEvent, MouseKind},
+    platform::{open_in_zed, open_url, open_zed_diff, set_clipboard_text, Key, MouseEvent, MouseKind},
     ui::{shown_char, text_width, Color, Drawer, Layout, Line, Rect, Span},
 };
 
@@ -123,6 +125,8 @@ pub struct Mode {
     // true: only my commits (not on the base branch, no merges), false: the whole history, which
     // is what the list starts with
     only_mine: bool,
+    // what the commits are about: all of them, or those of one file or one line
+    scope: LogScope,
     // true when git has no more commits to give, so the cursor at the end does not ask again
     all_loaded: bool,
 
@@ -168,7 +172,29 @@ pub struct Mode {
     // what was done with the mouse that the user should know, shown in the header
     notice: String,
 }
+// What the list of commits is asked for.
+#[derive(Clone)]
+struct LogQuery {
+    base: Option<&'static str>,
+    scope: LogScope,
+}
+
 impl Mode {
+    fn query(&self) -> LogQuery {
+        LogQuery { base: self.base(), scope: self.scope.clone() }
+    }
+
+    // Ask for the first page of the list again, after something changed what it shows.
+    fn reload(&mut self, ctx: &ModeContext) {
+        self.state = State::Waiting(WaitOperation::Refresh);
+        self.entries.clear();
+        self.error.clear();
+        self.all_loaded = false;
+        self.select = SelectMenu::default();
+        self.filter.filter(self.entries.iter());
+        request(ctx, self.query(), |_| Ok(()));
+    }
+
     // The base branch to hide, None when the whole history is shown.
     fn base(&self) -> Option<&'static str> {
         if self.only_mine {
@@ -284,9 +310,13 @@ impl Mode {
                 self.file_select = SelectMenu::default();
                 self.rebuild_tree();
 
-                // start on the first file, so the diff pane has something to show at once
+                // start on the file the user is after when the commit has it, else on the first
+                // file, so the diff pane has something to show at once
+                let wanted = self.wanted_path(ctx);
+                let is_wanted =
+                    |row: &TreeRow| matches!(&row.kind, TreeRowKind::File { path, .. } if Some(path) == wanted.as_ref());
                 let first_file = self.tree_rows.iter().position(|row| matches!(row.kind, TreeRowKind::File { .. }));
-                self.file_select.cursor = first_file.unwrap_or(0);
+                self.file_select.cursor = self.tree_rows.iter().position(is_wanted).or(first_file).unwrap_or(0);
                 self.file_select.show_cursor(Layout::new(ctx.viewport_size).files.inner_height());
             }
             return;
@@ -301,6 +331,14 @@ impl Mode {
                 let result = ctx.backend.changed_files(&source);
                 ctx.event_sender.send_response(ModeResponse::Workspace(Response::Files(source, result)));
             });
+        }
+    }
+
+    // The file the user is after: the one whose history is shown, else the one the editor has open.
+    fn wanted_path(&self, ctx: &ModeContext) -> Option<String> {
+        match &self.scope {
+            LogScope::File(path) | LogScope::Line { path, .. } => Some(path.clone()),
+            LogScope::Whole => ctx.editor.as_ref().map(|editor| editor.path.clone()),
         }
     }
 
@@ -384,6 +422,15 @@ impl Mode {
             return ModeStatus { pending_input: true };
         }
 
+        // Esc takes the scope away, and is no "back" then
+        if key.is_cancel() && self.scope != LogScope::Whole {
+            if matches!(self.state, State::Idle) {
+                self.scope = LogScope::Whole;
+                self.reload(ctx);
+            }
+            return ModeStatus { pending_input: true };
+        }
+
         let available_height = self.visible_height(ctx);
         self.select.on_key(self.filter.visible_indices().len(), available_height, key);
 
@@ -395,10 +442,10 @@ impl Mode {
             self.state = State::Waiting(WaitOperation::Refresh);
             // the first row is the working tree, git does not know it
             let start = self.entries.len() - 1;
-            let base = self.base();
+            let query = self.query();
             let ctx = ctx.clone();
             thread::spawn(move || {
-                let result = ctx.backend.log_since(start, PAGE_SIZE, base);
+                let result = ctx.backend.log_since(start, PAGE_SIZE, query.base, &query.scope);
                 ctx.event_sender.send_response(ModeResponse::Workspace(Response::Refresh(result)));
             });
         }
@@ -418,29 +465,23 @@ impl Mode {
                 // switch between my commits and the whole history
                 Key::Char('o') => {
                     self.only_mine = !self.only_mine;
-                    self.state = State::Waiting(WaitOperation::Refresh);
-                    self.entries.clear();
-                    self.error.clear();
-                    self.all_loaded = false;
-                    self.select = SelectMenu::default();
-                    self.filter.filter(self.entries.iter());
-                    request(ctx, self.base(), |_| Ok(()));
+                    self.reload(ctx);
                 }
                 Key::Char('c') => {
                     if let Some(revision) = current_commit {
                         self.state = State::Waiting(WaitOperation::Checkout);
-                        request(ctx, self.base(), move |b| b.checkout(&revision));
+                        request(ctx, self.query(), move |b| b.checkout(&revision));
                     }
                 }
                 Key::Char('r') => {
                     if let Some(revision) = current_commit {
                         self.state = State::Waiting(WaitOperation::Reset);
-                        request(ctx, self.base(), move |b| b.reset(&revision));
+                        request(ctx, self.query(), move |b| b.reset(&revision));
                     }
                 }
                 Key::Char('R') => {
                     self.state = State::Waiting(WaitOperation::Reset);
-                    request(ctx, self.base(), move |b| b.reset(""));
+                    request(ctx, self.query(), move |b| b.reset(""));
                 }
                 // mark the commit as the base of a comparison, or take the mark away
                 Key::Char('m') => {
@@ -451,24 +492,24 @@ impl Mode {
                 Key::Char('M') => {
                     if let Some(revision) = current_commit {
                         self.state = State::Waiting(WaitOperation::Merge);
-                        request(ctx, self.base(), move |b| b.merge(&revision));
+                        request(ctx, self.query(), move |b| b.merge(&revision));
                     }
                 }
                 Key::Char('f') => {
                     self.state = State::Waiting(WaitOperation::Fetch);
-                    request(ctx, self.base(), Backend::fetch);
+                    request(ctx, self.query(), Backend::fetch);
                 }
                 Key::Char('p') => {
                     self.state = State::Waiting(WaitOperation::Pull);
-                    request(ctx, self.base(), Backend::pull);
+                    request(ctx, self.query(), Backend::pull);
                 }
                 Key::Char('P') => {
                     self.state = State::Waiting(WaitOperation::Push);
-                    request(ctx, self.base(), Backend::push);
+                    request(ctx, self.query(), Backend::push);
                 }
                 Key::Char('g') => {
                     self.state = State::Waiting(WaitOperation::Push);
-                    request(ctx, self.base(), Backend::push_gerrit); // push to gerrit
+                    request(ctx, self.query(), Backend::push_gerrit); // push to gerrit
                 }
                 _ => (),
             }
@@ -534,6 +575,7 @@ impl Mode {
             (Key::Enter, Some(TreeRowKind::File { .. })) => self.focus = Focus::Diff,
             // open the file in the editor, at its first change
             (Key::Char('e'), Some(TreeRowKind::File { .. })) => self.open_diff_row(0),
+            (Key::Char('d'), Some(TreeRowKind::File { .. })) => self.open_diff_in_editor(ctx),
             // a file in a folder: close the folder, the cursor goes to it
             (Key::Left, Some(TreeRowKind::File { .. })) if self.parent_folder(self.file_select.cursor).is_some() => {
                 self.close_parent_folder(available_height)
@@ -569,6 +611,7 @@ impl Mode {
             }
             Key::Left => self.diff_hscroll = self.diff_hscroll.saturating_sub(HSCROLL_STEP),
             Key::Char('e') => self.open_diff_row(self.diff_scroll),
+            Key::Char('d') => self.open_diff_in_editor(ctx),
             Key::Char('n') => self.find_next(ctx, true),
             Key::Char('N') => self.find_next(ctx, false),
             Key::Char(']') => self.jump_hunk(ctx, true),
@@ -721,7 +764,12 @@ impl Mode {
                 let base = self.marked.as_ref().map(|marked| format!(" base:{}", marked)).unwrap_or_default();
                 // the hint comes last, it is the first thing to lose when the title is cut
                 let (shown, other) = if self.only_mine { ("mine", "all") } else { ("all", "mine") };
-                format!("Commits [{}]{} (o: {})", shown, base, other)
+                let scope = match &self.scope {
+                    LogScope::Whole => String::new(),
+                    LogScope::File(path) => format!(" of {} (esc: all)", path),
+                    LogScope::Line { path, line, .. } => format!(" of {}:{} (esc: all)", path, line),
+                };
+                format!("Commits [{}]{}{} (o: {})", shown, scope, base, other)
             }
             Focus::Diff => self.diff_title(),
         }
@@ -811,6 +859,66 @@ impl Mode {
         } else {
             format!("opened {}:{} in zed (the file may have changed since this commit)", path, line)
         };
+    }
+
+    // h and H: the file, the line in it and the revision that line is counted in, as the keys
+    // that show a history want them. In the list of commits this is the place the editor was at
+    // when the program started, if it told; in the other panes it is the file under the cursor of
+    // the tree, and the row of the diff at the top.
+    fn history_target(&self, ctx: &ModeContext) -> Option<(String, u32, String)> {
+        if let (Focus::Commits, Some(editor)) = (self.focus, &ctx.editor) {
+            return Some((editor.path.clone(), editor.line, "HEAD".to_owned()));
+        }
+
+        let (source, path) = self.diff_target()?;
+        let row = if self.focus == Focus::Diff { self.diff_scroll } else { 0 };
+        // the line is the one of the file as the diff shows it: in the newer side of the commit
+        let from = match source {
+            DiffSource::Commit(hash) => hash,
+            DiffSource::Range { to, .. } => to,
+            DiffSource::Worktree { .. } => "HEAD".to_owned(),
+        };
+        Some((path, self.line_at(row), from))
+    }
+
+    // h shows the history of a file in the list of commits, H the history of a line of it.
+    fn show_history(&mut self, ctx: &ModeContext, line: bool) {
+        if !matches!(self.state, State::Idle) {
+            self.notice = "git is busy, try again".to_owned();
+            return;
+        }
+        let (path, number, from) = match self.history_target(ctx) {
+            Some(target) => target,
+            None => {
+                self.notice = "no file to show the history of".to_owned();
+                return;
+            }
+        };
+
+        self.notice = if line { format!("history of {}:{}", path, number) } else { format!("history of {}", path) };
+        self.scope = if line { LogScope::Line { path, line: number, from } } else { LogScope::File(path) };
+        self.focus = Focus::Commits;
+        self.reload(ctx);
+    }
+
+    // d: show the changes of the file in the editor, as a diff of the two sides. The sides are
+    // written to files in the temp folder first, in a thread: git is asked for both.
+    fn open_diff_in_editor(&mut self, ctx: &ModeContext) {
+        let (source, path) = match self.diff_target() {
+            Some(key) => key,
+            None => return,
+        };
+        self.notice = format!("opening the diff of {} in zed ...", path);
+
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let text = match write_diff_sides(ctx.backend.deref(), &source, &path) {
+                Ok((old, new)) if open_zed_diff(&old, &new) => format!("opened the diff of {} in zed", path),
+                Ok(_) => "could not start zed, is it on the PATH?".to_owned(),
+                Err(error) => format!("diff of {} in zed: {}", path, error),
+            };
+            ctx.event_sender.send_response(ModeResponse::Workspace(Response::Notice(text)));
+        });
     }
 
     // A click on a row: the folder opens or closes, a double click on a file goes to its diff, a
@@ -1204,7 +1312,7 @@ impl ModeTrait for Mode {
         self.select.saturate_cursor(self.filter.visible_indices().len());
         self.sync(ctx);
 
-        request(ctx, self.base(), |_| Ok(()));
+        request(ctx, self.query(), |_| Ok(()));
     }
 
     fn on_key(&mut self, ctx: &ModeContext, key: Key) -> ModeStatus {
@@ -1247,12 +1355,12 @@ impl ModeTrait for Mode {
             return ModeStatus { pending_input: false };
         }
 
-        // y and B work in every pane, unless the filter text is being typed
-        if !self.filter.has_focus() && matches!(key, Key::Char('y' | 'B')) {
-            if key == Key::Char('y') {
-                self.copy_target(ctx);
-            } else {
-                self.open_pull_request(ctx);
+        // y, B, h and H work in every pane, unless the filter text is being typed
+        if !self.filter.has_focus() && matches!(key, Key::Char('y' | 'B' | 'h' | 'H')) {
+            match key {
+                Key::Char('y') => self.copy_target(ctx),
+                Key::Char('B') => self.open_pull_request(ctx),
+                _ => self.show_history(ctx, key == Key::Char('H')),
             }
             return ModeStatus { pending_input: false };
         }
@@ -1360,17 +1468,17 @@ impl ModeTrait for Mode {
             Focus::Commits => {
                 let left_help =
                     "[m]mark [c]checkout [enter]details [y]copy [B]PR [f]fetch [p]pull [P]push [g]gerrit [r/R]reset [M]merge";
-                let right_help = "[tab]pane [o]mine/all [ctrl+f]filter";
+                let right_help = "[tab]pane [o]mine/all [h/H]file/line history [ctrl+f]filter";
                 (name, left_help, right_help)
             }
             Focus::Files => {
                 let left_help = "[enter]read diff [left/right]close/open folder [/]search [v]split/unified";
-                let right_help = "[e]zed [y]copy [B]PR [tab]pane";
+                let right_help = "[e/d]zed [y]copy [B]PR [h/H]history [tab]pane";
                 (name, left_help, right_help)
             }
             Focus::Diff => {
-                let left_help = "[arrows]scroll [/]search [n/N]match []/[]hunk [}/{]file [v]split/unified";
-                let right_help = "[e/dbl-click]zed [y]copy [B]PR [esc]clear [tab]pane";
+                let left_help = "[/]search [n/N]match []/[]hunk [}/{]file [v]split/unified";
+                let right_help = "[e/d/dbl-click]zed [y]copy [B]PR [h/H]history [esc]clear [tab]pane";
                 (name, left_help, right_help)
             }
         }
@@ -1388,6 +1496,51 @@ impl ModeTrait for Mode {
     }
 }
 
+// Write the two sides of the changes of a file to files in the temp folder, for an editor that
+// shows two files as a diff. A side that git does not have (a new or a deleted file) is empty.
+// The new side of the working tree is the file itself.
+fn write_diff_sides(backend: &dyn Backend, source: &DiffSource, path: &str) -> BackendResult<(PathBuf, PathBuf)> {
+    let (old_rev, new_rev) = match source {
+        DiffSource::Commit(hash) => (format!("{}^", hash), Some(hash.as_str())),
+        DiffSource::Range { from, to, .. } => (format!("{}^", from), Some(to.as_str())),
+        DiffSource::Worktree { from: Some(from), .. } => (format!("{}^", from), None),
+        DiffSource::Worktree { from: None, .. } => ("HEAD".to_owned(), None),
+    };
+
+    // one folder for each pair of revisions, the sides keep the name of the file for the editor
+    // (its language comes from the extension)
+    let label: String = format!("{}-{}", old_rev, new_rev.unwrap_or("worktree"))
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let dir = std::env::temp_dir().join("gituse-diff").join(label);
+
+    let write_side = |side: &str, text: String| -> BackendResult<PathBuf> {
+        let folder = dir.join(side);
+        fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        let file = folder.join(name);
+        fs::write(&file, text).map_err(|error| error.to_string())?;
+        Ok(file)
+    };
+
+    let old = write_side("old", backend.file_at(&old_rev, path).unwrap_or_default())?;
+    let new = match new_rev {
+        Some(rev) => write_side("new", backend.file_at(rev, path).unwrap_or_default())?,
+        None => {
+            let file = std::env::current_dir()
+                .map_err(|error| error.to_string())?
+                .join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if file.exists() {
+                file
+            } else {
+                write_side("new", String::new())?
+            }
+        }
+    };
+    Ok((old, new))
+}
+
 // Make room in a cache that is full by dropping all of it but the entry that is on the screen,
 // which would otherwise be asked from git again at once.
 fn evict_all_but<K: Hash + Eq, V>(cache: &mut HashMap<K, V>, max_len: usize, keep: Option<&K>) {
@@ -1397,13 +1550,13 @@ fn evict_all_but<K: Hash + Eq, V>(cache: &mut HashMap<K, V>, max_len: usize, kee
 }
 
 // Run `f` on a thread, then load the first page of commits again (the list may have changed).
-fn request<F>(ctx: &ModeContext, base: Option<&'static str>, f: F)
+fn request<F>(ctx: &ModeContext, query: LogQuery, f: F)
 where
     F: 'static + Send + Sync + FnOnce(&dyn Backend) -> BackendResult<()>,
 {
     let ctx = ctx.clone();
     thread::spawn(move || {
-        let result = f(ctx.backend.deref()).and_then(|_| ctx.backend.log_since(0, PAGE_SIZE, base));
+        let result = f(ctx.backend.deref()).and_then(|_| ctx.backend.log_since(0, PAGE_SIZE, query.base, &query.scope));
         ctx.event_sender.send_response(ModeResponse::Workspace(Response::Refresh(result)));
     });
 }

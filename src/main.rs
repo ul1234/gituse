@@ -12,28 +12,38 @@ mod ui;
 fn main() {
     tool::log_init();
 
-    let mut args = env::args();
-    args.next();
-    if let Some(arg) = args.next() {
-        if args.next().is_some() {
-            eprintln!("too many args");
-        } else {
-            match &arg[..] {
-                "-h" | "--help" => {
-                    let name = env!("CARGO_PKG_NAME");
-                    let version = env!("CARGO_PKG_VERSION");
-                    println!("{} v{}", name, version);
-                    println!();
-                    println!("{}", env!("CARGO_PKG_DESCRIPTION"));
-                    println!();
-                    println!("\t-h --help\tprint this help message and exit");
-                    println!("\t-v --version\tprint version number and exit");
-                }
-                "-v" | "--version" => {
-                    print!("{}", env!("CARGO_PKG_VERSION"));
-                }
-                arg => eprintln!("invalid argument '{}'", arg),
+    // where the editor was, when it started the program
+    let mut file = None;
+    let mut line = 1;
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match &arg[..] {
+            "-h" | "--help" => {
+                let name = env!("CARGO_PKG_NAME");
+                let version = env!("CARGO_PKG_VERSION");
+                println!("{} v{}", name, version);
+                println!();
+                println!("{}", env!("CARGO_PKG_DESCRIPTION"));
+                println!();
+                println!("\t-h --help\tprint this help message and exit");
+                println!("\t-v --version\tprint version number and exit");
+                println!("\t--file PATH\tabsolute path of the file the editor has open");
+                println!("\t--line N\tline of that file the cursor of the editor is on");
             }
+            "-v" | "--version" => {
+                print!("{}", env!("CARGO_PKG_VERSION"));
+            }
+            "--file" => {
+                file = args.next();
+                continue;
+            }
+            // a line that is no number is no place either, the file alone is enough
+            "--line" => {
+                line = args.next().and_then(|text| text.parse().ok()).unwrap_or(1);
+                continue;
+            }
+            arg => eprintln!("invalid argument '{}'", arg),
         }
         return;
     }
@@ -68,7 +78,8 @@ fn main() {
         stdout.flush().unwrap();
     }
 
-    application::run(platform_event_reader, backend);
+    let editor = file.and_then(|file| mode::EditorPos::new(&root, &file, line));
+    application::run(platform_event_reader, backend, editor);
 
     {
         let stdout = io::stdout();
