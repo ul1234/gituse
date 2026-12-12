@@ -421,7 +421,8 @@ impl Backend for Git {
         let extra = options.args();
         match source {
             DiffSource::Commit(revision) => {
-                let mut args = vec!["show", "--first-parent", "--format=", "--no-renames", "--no-color", "--no-ext-diff"];
+                let mut args = vec!["show", "--first-parent", "--format="];
+                args.extend_from_slice(&PATCH_FLAGS);
                 args.extend_from_slice(&extra);
                 args.extend_from_slice(&[revision, "--", path]);
                 let patch = Process::spawn("git", &args)?.wait()?;
@@ -540,10 +541,15 @@ fn before(revision: &str) -> String {
     hash
 }
 
+// What every patch is made with: no rename detection, no color and no other tool, so that a user
+// config can not change what the program reads.
+const PATCH_FLAGS: [&str; 3] = ["--no-renames", "--no-color", "--no-ext-diff"];
+
 // The patch of one file between two revisions, or the first revision and the working tree when
 // there is only one.
 fn diff_patch(revisions: &[&str], path: &str, extra: &[&str]) -> BackendResult<String> {
-    let mut args = vec!["diff", "--no-renames", "--no-color", "--no-ext-diff"];
+    let mut args = vec!["diff"];
+    args.extend_from_slice(&PATCH_FLAGS);
     args.extend_from_slice(extra);
     args.extend_from_slice(revisions);
     args.extend_from_slice(&["--", path]);
