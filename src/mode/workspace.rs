@@ -120,8 +120,9 @@ pub struct Mode {
     error: String,
     select: SelectMenu,
     filter: Filter,
-    // false: only my commits (not on the base branch, no merges), true: the whole history
-    show_all: bool,
+    // true: only my commits (not on the base branch, no merges), false: the whole history, which
+    // is what the list starts with
+    only_mine: bool,
     // true when git has no more commits to give, so the cursor at the end does not ask again
     all_loaded: bool,
 
@@ -170,10 +171,10 @@ pub struct Mode {
 impl Mode {
     // The base branch to hide, None when the whole history is shown.
     fn base(&self) -> Option<&'static str> {
-        if self.show_all {
-            None
-        } else {
+        if self.only_mine {
             base_branch()
+        } else {
+            None
         }
     }
 
@@ -416,7 +417,7 @@ impl Mode {
             match key {
                 // switch between my commits and the whole history
                 Key::Char('o') => {
-                    self.show_all = !self.show_all;
+                    self.only_mine = !self.only_mine;
                     self.state = State::Waiting(WaitOperation::Refresh);
                     self.entries.clear();
                     self.error.clear();
@@ -719,7 +720,7 @@ impl Mode {
             Focus::Commits => {
                 let base = self.marked.as_ref().map(|marked| format!(" base:{}", marked)).unwrap_or_default();
                 // the hint comes last, it is the first thing to lose when the title is cut
-                let (shown, other) = if self.show_all { ("all", "mine") } else { ("mine", "all") };
+                let (shown, other) = if self.only_mine { ("mine", "all") } else { ("all", "mine") };
                 format!("Commits [{}]{} (o: {})", shown, base, other)
             }
             Focus::Diff => self.diff_title(),
