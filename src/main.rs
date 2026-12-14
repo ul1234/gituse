@@ -51,8 +51,12 @@ fn main() {
     let (root, backend) = match backend::backend_from_current_repository() {
         Some((root, backend)) => (root, backend),
         None => {
-            eprintln!("no repository found");
-            return;
+            // a failure code, so that a shell line can tell (a tab started for gituse stays open then)
+            eprintln!(
+                "no git repository here: {}",
+                std::env::current_dir().map(|dir| dir.display().to_string()).unwrap_or_default()
+            );
+            std::process::exit(1);
         }
     };
 
