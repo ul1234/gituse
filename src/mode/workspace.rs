@@ -55,7 +55,9 @@ type DiffKey = (DiffSource, String);
 type FileDiff = BackendResult<Arc<Patch>>;
 
 pub enum Response {
-    Refresh(BackendResult<(usize, Vec<LogEntry>)>),
+    // A page of commits, and for the first page whether the working tree has uncommitted changes
+    // (None for the pages that follow, they say nothing about it).
+    Refresh(BackendResult<(usize, Vec<LogEntry>)>, Option<bool>),
     // the changed files of one source
     Files(DiffSource, BackendResult<Vec<RevisionEntry>>),
     // the diff of one file of one commit, made with these options
@@ -242,6 +244,12 @@ impl Mode {
         } else {
             rows
         }
+    }
+
+    // 1 when the first row is the uncommitted changes, 0 when the working tree is clean (the row is
+    // left out then) or nothing is loaded yet.
+    fn worktree_rows(&self) -> usize {
+        self.entries.first().map_or(0, |entry| entry.is_worktree() as usize)
     }
 
     fn selected_entry(&self) -> Option<&LogEntry> {
@@ -472,13 +480,13 @@ impl Mode {
         let at_last_entry = current_entry_index.map(|i| i + 1 == self.entries.len()).unwrap_or(false);
         if matches!(self.state, State::Idle) && !self.all_loaded && at_last_entry {
             self.state = State::Waiting(WaitOperation::Refresh);
-            // the first row is the working tree, git does not know it
-            let start = self.entries.len() - 1;
+            // the row of the working tree, when there is one, is no commit of git
+            let start = self.entries.len() - self.worktree_rows();
             let query = self.query();
             let ctx = ctx.clone();
             thread::spawn(move || {
                 let result = ctx.backend.log_since(start, PAGE_SIZE, query.base, &query.scope);
-                ctx.event_sender.send_response(ModeResponse::Workspace(Response::Refresh(result)));
+                ctx.event_sender.send_response(ModeResponse::Workspace(Response::Refresh(result, None)));
             });
         }
 
@@ -1126,7 +1134,7 @@ impl Mode {
             lines.push(Line::new(if hovered { cursor_bg } else { Color::Black }, spans));
         }
 
-        // the row of the uncommitted changes is always there, it is no commit
+        // the row of the uncommitted changes is no commit
         if self.entries.iter().all(LogEntry::is_worktree) {
             let text = match self.state {
                 State::Idle => "no commits",
@@ -1463,7 +1471,7 @@ impl ModeTrait for Mode {
     fn on_response(&mut self, ctx: &ModeContext, response: ModeResponse) {
         let response = as_variant!(response, ModeResponse::Workspace).unwrap();
         match response {
-            Response::Refresh(result) => {
+            Response::Refresh(result, dirty) => {
                 self.error.clear();
                 self.state = State::Idle;
 
@@ -1475,16 +1483,26 @@ impl ModeTrait for Mode {
                         // a short page means git has nothing more
                         self.all_loaded = entries.len() < PAGE_SIZE;
 
-                        // The first row is the uncommitted changes, the commits follow it. The
-                        // first time the list is filled the cursor starts on the newest commit.
-                        let first_load = self.entries.is_empty();
-                        self.entries.truncate(start_index + 1);
-                        if self.entries.is_empty() {
-                            self.entries.push(LogEntry::worktree());
+                        // The uncommitted changes are the first row, the commits follow it. The row
+                        // is there only while the working tree has changes: the first page says so,
+                        // the pages after it keep what the list has. A new list has the cursor on
+                        // its first row, the changes or else the newest commit.
+                        let was_loaded = !self.entries.is_empty();
+                        let had_row = self.worktree_rows();
+                        match dirty {
+                            Some(dirty) => {
+                                self.entries.clear();
+                                if dirty {
+                                    self.entries.push(LogEntry::worktree());
+                                }
+                            }
+                            None => self.entries.truncate(start_index + had_row),
                         }
                         self.entries.extend(entries);
-                        if first_load && self.entries.len() > 1 {
-                            self.select.cursor = 1;
+
+                        // a reloaded list keeps the commit under the cursor, the row came or went
+                        if was_loaded {
+                            self.select.cursor = (self.select.cursor + self.worktree_rows()).saturating_sub(had_row);
                         }
                     }
                     Err(error) => {
@@ -1634,15 +1652,30 @@ fn evict_all_but<K: Hash + Eq, V>(cache: &mut HashMap<K, V>, max_len: usize, kee
     }
 }
 
-// Run `f` on a thread, then load the first page of commits again (the list may have changed).
+// Run `f` on a thread, then load the first page of commits again (the list may have changed),
+// and look whether the working tree has uncommitted changes.
 fn request<F>(ctx: &ModeContext, query: LogQuery, f: F)
 where
     F: 'static + Send + Sync + FnOnce(&dyn Backend) -> BackendResult<()>,
 {
     let ctx = ctx.clone();
     thread::spawn(move || {
-        let result = f(ctx.backend.deref()).and_then(|_| ctx.backend.log_since(0, PAGE_SIZE, query.base, &query.scope));
-        ctx.event_sender.send_response(ModeResponse::Workspace(Response::Refresh(result)));
+        let result = f(ctx.backend.deref()).and_then(|_| {
+            // git status is slow on a big repository: let it run while the log is read
+            let status = {
+                let ctx = ctx.clone();
+                thread::spawn(move || ctx.backend.status().map(|info| !info.entries.is_empty()))
+            };
+            let page = ctx.backend.log_since(0, PAGE_SIZE, query.base, &query.scope)?;
+            // a status that cannot be read counts as no changes, the commits are still worth showing
+            let dirty = status.join().ok().and_then(Result::ok).unwrap_or(false);
+            Ok((page, dirty))
+        });
+        let response = match result {
+            Ok((page, dirty)) => Response::Refresh(Ok(page), Some(dirty)),
+            Err(error) => Response::Refresh(Err(error), None),
+        };
+        ctx.event_sender.send_response(ModeResponse::Workspace(response));
     });
 }
 
