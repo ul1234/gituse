@@ -148,19 +148,58 @@ fn spawn_detached(mut command: std::process::Command) -> bool {
     hide_console(&mut command).spawn().is_ok()
 }
 
+// The command line tool of Zed, it has to be on the PATH.
+fn zed_command() -> std::process::Command {
+    std::process::Command::new("zed")
+}
+
 /// Open `path` at `line` in the Zed editor, through its command line tool. Zed puts the file in
 /// the window of the project it belongs to when there is one. False when the tool could not be
 /// started (it is not on the PATH).
 pub fn open_in_zed(path: &std::path::Path, line: u32) -> bool {
-    let mut command = std::process::Command::new("zed");
+    let mut command = zed_command();
     command.arg(format!("{}:{}", path.display(), line));
     spawn_detached(command)
 }
 
 /// Show two files in Zed as a diff, `old` on the left. False when the tool could not be started.
 pub fn open_zed_diff(old: &std::path::Path, new: &std::path::Path) -> bool {
-    let mut command = std::process::Command::new("zed");
+    let mut command = zed_command();
     command.arg("--diff").arg(old).arg(new);
+    spawn_detached(command)
+}
+
+/// The link with which Zed shows a commit: it wants the commit and the folder of the repository,
+/// both in the link, the folder written with / and every byte of it that is no letter, digit or
+/// one of "-_.~" as %XX.
+fn zed_commit_link(repo: &std::path::Path, full_hash: &str) -> String {
+    let folder = repo.to_string_lossy().replace('\\', "/");
+    let mut escaped = String::new();
+    for byte in folder.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            escaped.push(byte as char);
+        } else {
+            escaped.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    format!("zed://git/commit/{}?repo={}", full_hash, escaped)
+}
+
+/// Show the commit in Zed, as its page of changes. Zed looks for the repository among the
+/// projects it has open, and a link for a repository that is not open yet is lost: so the folder
+/// is opened first (this only brings the window forward when it is open already), and the link is
+/// sent when the window had time to load it. This waits, call it from a thread. False when the
+/// tool could not be started.
+pub fn open_zed_commit(repo: &std::path::Path, full_hash: &str) -> bool {
+    let mut command = zed_command();
+    command.arg(repo);
+    if !spawn_detached(command) {
+        return false;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(2000));
+
+    let mut command = zed_command();
+    command.arg(zed_commit_link(repo, full_hash));
     spawn_detached(command)
 }
 
@@ -727,5 +766,16 @@ impl PlatformEventReader {
                 _ => (),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zed_commit_link_has_the_folder_escaped() {
+        let link = zed_commit_link(std::path::Path::new("D:/01.Code/git use"), "abc123");
+        assert_eq!(link, "zed://git/commit/abc123?repo=D%3A%2F01.Code%2Fgit%20use");
     }
 }

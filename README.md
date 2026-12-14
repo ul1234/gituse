@@ -13,7 +13,7 @@ one pane to the next. The arrows never leave the pane they are used in. The mous
 click to select, wheel to scroll, drag to select text (it is copied when the button goes up),
 double click a file to read its diff.
 
-The first row of the commit list is the uncommitted changes.
+The first row of the commit list is the uncommitted changes. It is there only while the working tree has changes, else the list starts with the newest commit.
 
 ### Commits
 
@@ -29,6 +29,7 @@ The first row of the commit list is the uncommitted changes.
 | `f` `p` `P` `g` | fetch, pull, push, push to gerrit |
 | `y` | copy the full hash |
 | `B` | open the pull request of the commit in the browser (GitHub and Bitbucket Server) |
+| `d` | show the commit in the editor, as its page of changes (needs about 2 seconds, Zed has to open the repository first) |
 
 The base branch of "mine" is `origin/lte_cue_system_int` when the repository has it, else the
 default branch of the remote (`origin/HEAD`), else every commit is shown.

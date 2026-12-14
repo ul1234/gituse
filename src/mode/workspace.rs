@@ -19,7 +19,7 @@ use crate::{
         selection::Selection,
         *,
     },
-    platform::{open_in_zed, open_url, open_zed_diff, set_clipboard_text, Key, MouseEvent, MouseKind},
+    platform::{open_in_zed, open_url, open_zed_commit, open_zed_diff, set_clipboard_text, Key, MouseEvent, MouseKind},
     ui::{shown_char, text_width, Color, Drawer, Layout, Line, Rect, Span},
 };
 
@@ -500,6 +500,8 @@ impl Mode {
             }
         } else if let Key::Ctrl('f') = key {
             self.filter.enter();
+        } else if let Key::Char('d') = key {
+            self.open_commit_in_editor(ctx);
         } else if let State::Idle = self.state {
             match key {
                 // switch between my commits and the whole history
@@ -951,6 +953,32 @@ impl Mode {
         self.focus = Focus::Commits;
         self.zoom = false;
         self.reload(ctx);
+    }
+
+    // d in the list of commits: show the commit under the cursor in the editor, as its page of
+    // changes. The editor takes a while when it has to open the repository first, so this is done
+    // in a thread.
+    fn open_commit_in_editor(&mut self, ctx: &ModeContext) {
+        let hash = match self.selected_commit() {
+            Some(hash) => hash.to_owned(),
+            None => {
+                self.notice = "no commit here (d in the files shows the changes of a file)".to_owned();
+                return;
+            }
+        };
+        self.notice = format!("opening {} in zed ...", hash);
+
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let text = match ctx.backend.full_hash(&hash) {
+                Ok(full) => match std::env::current_dir() {
+                    Ok(repo) if open_zed_commit(&repo, &full) => format!("opened {} in zed", hash),
+                    _ => "could not start zed, is it on the PATH?".to_owned(),
+                },
+                Err(error) => format!("{} in zed: {}", hash, error.trim()),
+            };
+            ctx.event_sender.send_response(ModeResponse::Workspace(Response::Notice(text)));
+        });
     }
 
     // d: show the changes of the file in the editor, as a diff of the two sides. The sides are
@@ -1569,7 +1597,7 @@ impl ModeTrait for Mode {
         match self.focus {
             Focus::Commits => {
                 let left_help =
-                    "[m]mark [c]checkout [enter]details [y]copy [B]PR [f]fetch [p]pull [P]push [g]gerrit [r/R]reset [M]merge";
+                    "[m]mark [c]checkout [enter]details [y]copy [B]PR [d]zed [f]fetch [p]pull [P]push [g]gerrit [r/R]reset [M]merge";
                 let right_help = "[tab]pane [o]mine/all [h/H]file/line history [ctrl+f]filter";
                 (name, left_help, right_help)
             }
