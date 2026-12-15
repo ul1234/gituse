@@ -402,7 +402,9 @@ impl Drawer {
     /// Draw a bordered pane: the title sits in the top border, `lines` fill the inside from the
     /// top. Every cell of `rect` is written, so nothing of the previous screen stays visible.
     /// Each row is placed with an absolute cursor move, the panes can be drawn in any order.
-    pub fn pane(&mut self, rect: Rect, title: &str, focused: bool, lines: &[Line]) {
+    /// `bar` is the thumb of a sideways scroll bar (first cell, length) that is drawn in the
+    /// bottom border, None for no bar.
+    pub fn pane(&mut self, rect: Rect, title: &str, focused: bool, lines: &[Line], bar: Option<(usize, usize)>) {
         if rect.w < 4 || rect.h < 3 {
             return;
         }
@@ -460,8 +462,16 @@ impl Drawer {
         self.move_to(rect.x, rect.y + rect.h - 1);
         self.set_colors(border_color, Color::Black);
         self.str("\u{2514}");
-        for _ in 0..inner_w {
-            self.str("\u{2500}");
+        for cell in 0..inner_w {
+            match bar {
+                // the thumb is a heavy line in white
+                Some((start, len)) if cell >= start && cell < start + len => {
+                    set_foreground_color(&mut self.buf, Color::White);
+                    self.str("\u{2501}");
+                    set_foreground_color(&mut self.buf, border_color);
+                }
+                _ => self.str("\u{2500}"),
+            }
         }
         self.str("\u{2518}");
 

@@ -115,6 +115,38 @@ struct Selecting {
     double: bool,
 }
 
+// The sideways scroll bar in the bottom border of the diff pane: a track `track` cells wide with a
+// thumb on it. The code is scrolled from 0 to `max` cells, the thumb goes from the first cell to
+// the last one it can take.
+struct HBar {
+    max: usize,
+    track: usize,
+    thumb: usize,
+}
+impl HBar {
+    // None when there is nothing to scroll or no room for a bar. The track is as wide as the code
+    // that is seen, so the thumb is as long a part of it as the code seen is of all of it.
+    fn new(max: usize, track: usize) -> Option<Self> {
+        if max == 0 || track < 2 {
+            return None;
+        }
+        let thumb = (track * track / (track + max)).clamp(1, track - 1);
+        Some(Self { max, track, thumb })
+    }
+
+    // The first cell of the thumb when the code is scrolled `hscroll` cells.
+    fn thumb_start(&self, hscroll: usize) -> usize {
+        let room = self.track - self.thumb;
+        (hscroll.min(self.max) * room + self.max / 2) / self.max
+    }
+
+    // The scroll that puts the first cell of the thumb on `start`.
+    fn hscroll_at(&self, start: usize) -> usize {
+        let room = self.track - self.thumb;
+        ((start.min(room) * self.max + room / 2) / room).min(self.max)
+    }
+}
+
 /// The main screen: files on the left top, commits on the left bottom, the diff on the right.
 /// The right pane shows the diff of the file under the cursor of the tree, or the details of the
 /// commit when the cursor is not on a file.
@@ -184,6 +216,9 @@ pub struct Mode {
 
     // text selected with the mouse, painted until the next key or press
     selecting: Option<Selecting>,
+    // While the thumb of the sideways scroll bar is dragged: the cells between its first cell and
+    // the place it was taken at, so that it does not jump under the mouse.
+    bar_grab: Option<usize>,
     // what was done with the mouse that the user should know, shown in the header
     notice: String,
 }
@@ -768,6 +803,43 @@ impl Mode {
         ModeStatus { pending_input: true }
     }
 
+    // The sideways scroll bar of the diff pane `rect`, None when the code has no room to move.
+    fn diff_bar(&self, rect: Rect) -> Option<HBar> {
+        let width = rect.inner_width();
+        let max = self.diff_patch()?.max_hscroll(self.side_by_side(), width);
+        HBar::new(max, width)
+    }
+
+    // The mouse went down on the bottom border of the diff pane where the bar is: the thumb comes
+    // to the mouse, and follows it sideways while the button is down (see `bar_drag`). Returns
+    // false when the press is not on the bar.
+    fn bar_press(&mut self, layout: &Layout, mouse: MouseEvent) -> bool {
+        let rect = layout.diff;
+        let on_border = rect.w > 2 && mouse.y + 1 == rect.y + rect.h && mouse.x > rect.x && mouse.x + 1 < rect.x + rect.w;
+        let bar = match self.diff_bar(rect) {
+            Some(bar) if on_border => bar,
+            _ => return false,
+        };
+
+        // on the thumb it is taken where it is, on the track the thumb comes to the mouse
+        let cell = (mouse.x - rect.x - 1) as usize;
+        let start = bar.thumb_start(self.diff_hscroll);
+        let grab = if cell >= start && cell < start + bar.thumb { cell - start } else { bar.thumb / 2 };
+        self.bar_grab = Some(grab);
+        self.focus = Focus::Diff;
+        self.bar_drag(layout, mouse.x);
+        true
+    }
+
+    // Move the code sideways to where the thumb, held as it was taken, is under column `x`.
+    fn bar_drag(&mut self, layout: &Layout, x: u16) {
+        let rect = layout.diff;
+        if let (Some(grab), Some(bar)) = (self.bar_grab, self.diff_bar(rect)) {
+            let cell = x.saturating_sub(rect.x + 1) as usize;
+            self.diff_hscroll = bar.hscroll_at(cell.saturating_sub(grab));
+        }
+    }
+
     // The pane under the mouse (the border included).
     fn pane_at(layout: &Layout, x: u16, y: u16) -> Option<Focus> {
         PANES.iter().copied().find(|&pane| Self::pane_rect(layout, pane).contains(x, y))
@@ -1075,6 +1147,9 @@ impl Mode {
             }
             MouseKind::Press | MouseKind::DoublePress => {
                 self.selecting = None;
+                if self.bar_press(&layout, mouse) {
+                    return ModeStatus { pending_input: false };
+                }
                 if let Some(pane) = Self::pane_at(&layout, mouse.x, mouse.y) {
                     self.focus = pane;
                     let cell = Self::cell_in(Self::pane_rect(&layout, pane), mouse.x, mouse.y);
@@ -1087,12 +1162,17 @@ impl Mode {
                 }
             }
             MouseKind::Drag => {
-                if let Some(selecting) = self.selecting.as_mut().filter(|selecting| selecting.dragging) {
+                if self.bar_grab.is_some() {
+                    self.bar_drag(&layout, mouse.x);
+                } else if let Some(selecting) = self.selecting.as_mut().filter(|selecting| selecting.dragging) {
                     let rect = Self::pane_rect(&layout, selecting.pane);
                     selecting.selection.end = Self::cell_in(rect, mouse.x, mouse.y);
                 }
             }
             MouseKind::Release => {
+                if self.bar_grab.take().is_some() {
+                    return ModeStatus { pending_input: false };
+                }
                 let (pane, selection, double) = match self.selecting.as_mut().filter(|selecting| selecting.dragging) {
                     Some(selecting) => {
                         selecting.dragging = false;
@@ -1628,7 +1708,11 @@ impl ModeTrait for Mode {
             }
             let mut lines = self.pane_lines(pane, &layout);
             self.paint_selection(pane, rect, &mut lines);
-            drawer.pane(rect, &self.pane_title(pane), self.focus == pane, &lines);
+            let bar = match pane {
+                Focus::Diff => self.diff_bar(rect).map(|bar| (bar.thumb_start(self.diff_hscroll), bar.thumb)),
+                _ => None,
+            };
+            drawer.pane(rect, &self.pane_title(pane), self.focus == pane, &lines, bar);
         }
     }
 }
@@ -1710,6 +1794,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_bar_thumb_follows_the_scroll() {
+        // 100 cells of code more than the 30 that are seen: the thumb is a fifth of the track
+        let bar = HBar::new(100, 30).unwrap();
+        assert_eq!(bar.thumb, 6);
+        assert_eq!(bar.thumb_start(0), 0);
+        assert_eq!(bar.thumb_start(100), 24);
+        assert_eq!(bar.thumb_start(50), 12);
+        // the way back, and the ends are held
+        assert_eq!(bar.hscroll_at(0), 0);
+        assert_eq!(bar.hscroll_at(24), 100);
+        assert_eq!(bar.hscroll_at(99), 100);
+        assert_eq!(bar.hscroll_at(12), 50);
+        // no bar when there is nothing to scroll or no room
+        assert!(HBar::new(0, 30).is_none());
+        assert!(HBar::new(10, 1).is_none());
+    }
 
     #[test]
     fn text_is_wrapped_at_spaces() {

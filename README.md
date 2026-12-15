@@ -11,7 +11,8 @@ The main screen has three panes: the changed files of a commit (top left), the c
 left) and the diff of the file under the cursor (right). `Tab` / `Shift+Tab` move the keys from
 one pane to the next. The arrows never leave the pane they are used in. The mouse works too:
 click to select, wheel to scroll, drag to select text (it is copied when the button goes up),
-double click a file to read its diff.
+double click a file to read its diff. When a line of the diff is longer than the pane, a bar
+shows in the bottom border of the pane: click or drag it to move the code sideways.
 
 The first row of the commit list is the uncommitted changes. It is there only while the working tree has changes, else the list starts with the newest commit.
 
